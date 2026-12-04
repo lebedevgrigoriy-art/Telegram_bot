@@ -223,12 +223,15 @@ def make_joy_comment(rows, period: str) -> str | None:
         return None
     listing = "\n".join(f"{d}: {t}" for d, t in items)
     prompt = (
-        f"Вот радости человека за {period}. Он записывал их каждый вечер, "
-        "потому что его цель: радовать себя и менять майндсет.\n\n"
+        f"Вот радости мужчины за {period}. Он записывал их каждый вечер, "
+        "его цель: радовать себя и менять майндсет.\n\n"
         f"{listing}\n\n"
-        "Напиши короткий тёплый комментарий, 4-6 предложений, на «ты», без markdown-заголовков. "
-        "Что из этого даёт больше всего энергии и настроения, какие радости стоит повторять чаще, "
-        "и одна маленькая идея радости на следующий период. Без пафоса и канцелярита."
+        "Напиши короткий комментарий, 3-5 предложений. Обращайся к нему на ты, в мужском роде. "
+        "Без приветствия, без похвалы за то, что он ведёт дневник, и ни слова о себе "
+        "(никаких уверена, рада, мне кажется). Сразу по делу: какие радости повторяются "
+        "и дают больше всего энергии, что стоит делать чаще, и одна конкретная маленькая радость "
+        "на следующий период. Опирайся только на его записи, ничего не додумывай. "
+        "Просто и тепло, без пафоса и канцелярита, без markdown, без кавычек-ёлочек и длинных тире."
     )
     return _ask_claude(prompt, max_tokens=800) or None
 
@@ -1004,7 +1007,7 @@ def format_book(book: dict, num: int) -> str:
 async def _send_book_card(bot, chat_id, book, num):
     """Карточка книги: с обложкой если есть; при сбое разметки шлём простым текстом."""
     caption = format_book(book, num)
-    cover = book.get("cover") or get_cover_url(book.get("title", ""), book.get("author", ""))
+    cover = book.get("cover") or (await asyncio.to_thread(get_cover_url, book.get("title", ""), book.get("author", "")))
     if len(caption) > 1000:
         cover = None  # подпись к фото ограничена 1024 символами
     try:
@@ -1025,7 +1028,7 @@ async def _send_book_card(bot, chat_id, book, num):
 
 
 async def send_weekly_books(bot, chat_id):
-    books = get_weekly_books()
+    books = (await asyncio.to_thread(get_weekly_books))
     if not books:
         await bot.send_message(chat_id=chat_id, text="📚 Не удалось найти свежие новинки. Попробуй позже.")
         return
@@ -1045,7 +1048,7 @@ async def send_weekly_books(bot, chat_id):
 
 
 async def send_recommendations(bot, chat_id, topic):
-    books = get_books_by_topic(topic)
+    books = (await asyncio.to_thread(get_books_by_topic, topic))
     if not books:
         await bot.send_message(chat_id=chat_id, text=f"📚 Не удалось найти книги по теме *{topic}*. Попробуй другую формулировку.", parse_mode="Markdown")
         return
@@ -1357,9 +1360,9 @@ def _find_snapshot_near(target_date, tolerance_days=4):
 
 async def daily_snapshot_job(context):
     """Ежедневно сохраняет снимок рынка для истории сравнений."""
-    rates = get_rates()
+    rates = (await asyncio.to_thread(get_rates))
     if rates:
-        _save_snapshot(rates)
+        (await asyncio.to_thread(_save_snapshot, rates))
 
 
 def make_market_review(period_label, days_back):
@@ -1557,12 +1560,12 @@ def _mark_movie_sent(movie_id, title):
 
 async def send_movies(bot, chat_id, period_label="недели"):
     await bot.send_message(chat_id=chat_id, text=f"🎬 *Новинки кино {period_label}*\n\nСобираю данные...", parse_mode="Markdown")
-    movies = get_new_movies(limit=20)  # берём с запасом, т.к. часть отсеется
+    movies = (await asyncio.to_thread(get_new_movies, limit=20))  # берём с запасом, т.к. часть отсеется
     if not movies:
         await bot.send_message(chat_id=chat_id, text="❌ Не удалось получить список фильмов.")
         return
 
-    sent_ids = _get_sent_movie_ids()
+    sent_ids = (await asyncio.to_thread(_get_sent_movie_ids))
     fresh = [m for m in movies if str(m.get("id")) not in sent_ids]
 
     if not fresh:
@@ -1578,15 +1581,15 @@ async def send_movies(bot, chat_id, period_label="недели"):
             title = movie.get("title", "")
             year = movie.get("release_date", "")[:4]
             poster_path = movie.get("poster_path")
-            details = get_movie_details(tmdb_id)
-            omdb = get_omdb_ratings(details.get("imdb_id", ""), title)
-            kp = get_kp_rating(title, year)
+            details = (await asyncio.to_thread(get_movie_details, tmdb_id))
+            omdb = (await asyncio.to_thread(get_omdb_ratings, details.get("imdb_id", ""), title))
+            kp = (await asyncio.to_thread(get_kp_rating, title, year))
             caption = format_movie_caption(movie, details, omdb, kp)
             if poster_path:
                 await bot.send_photo(chat_id=chat_id, photo=f"{TMDB_IMG}{poster_path}", caption=caption, parse_mode="Markdown")
             else:
                 await bot.send_message(chat_id=chat_id, text=caption, parse_mode="Markdown")
-            _mark_movie_sent(tmdb_id, title)
+            (await asyncio.to_thread(_mark_movie_sent, tmdb_id, title))
             shown += 1
             await asyncio.sleep(1)
         except Exception as e:
@@ -1963,57 +1966,58 @@ async def ask(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     context.user_data["answers"] = {}
     context.user_data["date"] = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+    context.user_data["mode"] = "day"
     await update.message.reply_text("Время для вечерней рефлексии ✍️\n\n" + QUESTIONS[0])
     return Q1
 
 
 async def answer_q1(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["answers"]["day"] = update.message.text
-    save_entry(context.user_data["date"], context.user_data["answers"])  # автосохранение прогресса
+    (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))  # автосохранение прогресса
     await update.message.reply_text(QUESTIONS[1])
     return Q_MOOD
 
 
 async def answer_mood(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["answers"]["mood"] = update.message.text
-    save_entry(context.user_data["date"], context.user_data["answers"])
+    (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
     await update.message.reply_text(QUESTIONS[2])
     return Q2
 
 
 async def answer_q2(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["answers"]["gratitude"] = update.message.text
-    save_entry(context.user_data["date"], context.user_data["answers"])
+    (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
     await update.message.reply_text(QUESTIONS[3])
     return Q_SELF
 
 
 async def answer_self(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["answers"]["self_gratitude"] = update.message.text
-    save_entry(context.user_data["date"], context.user_data["answers"])
+    (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
     await update.message.reply_text(QUESTIONS[4])
     return Q_JOY
 
 
 async def answer_joy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (update.message.text or "").strip()
+    # ответ сохраняем как есть, даже "ничем": так шаг считается пройденным,
+    # а в сводки такие ответы не попадают (их отсекает _is_empty_joy)
+    context.user_data["answers"]["joy"] = text
     if _is_empty_joy(text):
         # не блокируем: просто мягкая подсказка, и переходим к уроку
-        context.user_data["answers"]["joy"] = ""
         await update.message.reply_text(
             "Ничего страшного. Завтра попробуй заранее выбрать одну маленькую радость: "
             "кофе в любимом месте, прогулка, 15 минут на игру."
         )
-    else:
-        context.user_data["answers"]["joy"] = text
-    save_entry(context.user_data["date"], context.user_data["answers"])
+    (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
     await update.message.reply_text(QUESTIONS[5])
     return Q3
 
 
 async def answer_q3(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["answers"]["lesson"] = update.message.text
-    save_entry(context.user_data["date"], context.user_data["answers"])
+    (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
     await update.message.reply_text(QUESTIONS[6])
     return Q4
 
@@ -2025,8 +2029,8 @@ async def answer_q4(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["date"] = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
     if "answers" not in context.user_data:
         context.user_data["answers"] = {"plan": update.message.text}
-    save_entry(context.user_data["date"], context.user_data["answers"])
-    date_str, yesterday_plan = get_yesterday_plan()
+    (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
+    date_str, yesterday_plan = (await asyncio.to_thread(get_yesterday_plan))
     if yesterday_plan:
         context.user_data["yesterday_plan"] = yesterday_plan
         await update.message.reply_text(
@@ -2035,7 +2039,7 @@ async def answer_q4(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return Q5
     date_str = context.user_data["date"]
-    ok = save_entry(date_str, context.user_data["answers"])
+    ok = (await asyncio.to_thread(save_entry, date_str, context.user_data["answers"]))
     if ok:
         await update.message.reply_text(f"✅ Всё записано. Хорошего вечера!\n\nЗапись за {date_str} сохранена.")
     else:
@@ -2050,14 +2054,13 @@ async def answer_plan_review(update: Update, context: ContextTypes.DEFAULT_TYPE)
     review_text = update.message.text
     context.user_data["answers"]["plan_review"] = review_text
     date_str = context.user_data["date"]
-    ok = save_entry(date_str, context.user_data["answers"])
+    ok = (await asyncio.to_thread(save_entry, date_str, context.user_data["answers"]))
 
     # Gemini реагирует по контексту: хвалит за сделанное или мягко поддерживает
     yesterday_plan = context.user_data.get("yesterday_plan", "")
     reaction = ""
     if yesterday_plan and GEMINI_API_KEY:
-        reaction = _ask_claude(
-            "Вчера человек ставил такой план:\n"
+        reaction = (await asyncio.to_thread(_ask_claude, "Вчера человек ставил такой план:\n"
             f"{yesterday_plan}\n\n"
             "Вот что он сейчас написал о выполнении:\n"
             f"{review_text}\n\n"
@@ -2065,8 +2068,7 @@ async def answer_plan_review(update: Update, context: ContextTypes.DEFAULT_TYPE)
             "Если выполнил — искренне порадуйся за конкретные дела. "
             "Если не всё или ничего — поддержи без осуждения, помоги увидеть, что мешало, мягко настрой на завтра. "
             "Тёплый живой тон, на «ты», без шаблонов и нравоучений. Без markdown-заголовков.",
-            max_tokens=400,
-        )
+            max_tokens=400,))
 
     if reaction:
         await update.message.reply_text(f"💬 {reaction}")
@@ -2085,10 +2087,59 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
+# Шаги вечерней рефлексии по порядку: поле в базе, ключ ответа, название шага для сообщения
+REFLECTION_STEPS = [
+    ("day_text", "day", "день"),
+    ("mood", "mood", "самочувствие"),
+    ("gratitude", "gratitude", "благодарность"),
+    ("self_gratitude", "self_gratitude", "гордость"),
+    ("joy", "joy", "радость"),
+    ("lesson", "lesson", "урок"),
+    ("plan", "plan", "план на завтра"),
+]
+
+
+def _today_entry(date_str):
+    rows = sb_get("journal", {"date": f"eq.{date_str}"})
+    return rows[0] if rows else {}
+
+
+async def resume_reflection(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Текст пришёл, а опрос не идёт: скорее всего бот перезапускался и забыл, на каком мы вопросе.
+    Ответы сохраняются в базу после каждого шага, поэтому продолжаем с первого пустого поля."""
+    if update.effective_chat.id != MY_CHAT_ID:
+        return ConversationHandler.END
+    if context.user_data.get("mode") == "week":
+        return ConversationHandler.END   # идёт недельный опрос: это его ответ, не трогаем
+
+    date_str = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+    row = await asyncio.to_thread(_today_entry, date_str)
+    answers = {key: (row.get(field) or "") for field, key, _ in REFLECTION_STEPS}
+    answers["plan_review"] = row.get("plan_review") or ""
+    context.user_data.update(mode="day", date=date_str, answers=answers)
+
+    handlers = {"day": answer_q1, "mood": answer_mood, "gratitude": answer_q2,
+                "self_gratitude": answer_self, "joy": answer_joy, "lesson": answer_q3, "plan": answer_q4}
+    for _, key, label in REFLECTION_STEPS:
+        if not answers[key].strip():
+            await update.message.reply_text(f"↩️ Продолжаю с места, где остановились. Записал это в шаг: {label}.")
+            return await handlers[key](update, context)
+
+    if not answers["plan_review"].strip():
+        _, yesterday_plan = await asyncio.to_thread(get_yesterday_plan)
+        if yesterday_plan:
+            context.user_data["yesterday_plan"] = yesterday_plan
+            await update.message.reply_text("↩️ Продолжаю с места, где остановились. Записал это в шаг: вчерашний план.")
+            return await answer_plan_review(update, context)
+
+    await update.message.reply_text("✅ Запись за сегодня уже готова. Чтобы пройти заново: /ask")
+    return ConversationHandler.END
+
+
 async def history(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    rows = get_journal_history()
+    rows = (await asyncio.to_thread(get_journal_history))
     if not rows:
         await update.message.reply_text("Дневник пока пустой.")
         return
@@ -2110,7 +2161,7 @@ async def history(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    date_str, plan = get_yesterday_plan()
+    date_str, plan = (await asyncio.to_thread(get_yesterday_plan))
     if plan:
         await update.message.reply_text(f"📋 *План на сегодня:*\n\n{plan}", parse_mode="Markdown")
     else:
@@ -2120,13 +2171,13 @@ async def plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def gratitude_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    entries = get_monthly_gratitude()
+    entries = (await asyncio.to_thread(get_monthly_gratitude))
     _, month_name = _gratitude_target_month()
-    await update.message.reply_text(make_gratitude_summary(entries, month_name), parse_mode="Markdown")
+    await update.message.reply_text((await asyncio.to_thread(make_gratitude_summary, entries, month_name)), parse_mode="Markdown")
 
 
 async def morning_reminder(context: ContextTypes.DEFAULT_TYPE):
-    date_str, plan = get_yesterday_plan()
+    date_str, plan = (await asyncio.to_thread(get_yesterday_plan))
     if plan:
         await context.bot.send_message(chat_id=MY_CHAT_ID, text=f"☀️ Доброе утро!\n\n*План на сегодня:*\n\n{plan}", parse_mode="Markdown")
     else:
@@ -2138,9 +2189,9 @@ async def evening_questions(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def monthly_gratitude_report(context: ContextTypes.DEFAULT_TYPE):
-    entries = get_monthly_gratitude()
+    entries = (await asyncio.to_thread(get_monthly_gratitude))
     _, month_name = _gratitude_target_month()
-    await context.bot.send_message(chat_id=MY_CHAT_ID, text=make_gratitude_summary(entries, month_name), parse_mode="Markdown")
+    await context.bot.send_message(chat_id=MY_CHAT_ID, text=(await asyncio.to_thread(make_gratitude_summary, entries, month_name)), parse_mode="Markdown")
 
 
 async def _send_long(send_func, text, parse_mode="Markdown"):
@@ -2167,7 +2218,7 @@ async def portrait_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
     await update.message.reply_text("🖼 Собираю портрет месяца... Это займёт несколько секунд. 🧠")
-    portrait = make_month_portrait()
+    portrait = (await asyncio.to_thread(make_month_portrait))
     if portrait:
         month_name = datetime.now(TIMEZONE).strftime("%B %Y")
         await _send_long(update.message.reply_text, f"🖼 *Портрет месяца — {month_name}*\n\n{portrait}")
@@ -2178,7 +2229,7 @@ async def portrait_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def monthly_portrait_report(context: ContextTypes.DEFAULT_TYPE):
     """1-го числа — портрет ПРОШЕДШЕГО месяца."""
     last_month = (datetime.now(TIMEZONE).replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    portrait = make_month_portrait(last_month)
+    portrait = (await asyncio.to_thread(make_month_portrait, last_month))
     if portrait:
         month_name = (datetime.now(TIMEZONE).replace(day=1) - timedelta(days=1)).strftime("%B %Y")
         async def _send(text, parse_mode=None):
@@ -2186,12 +2237,12 @@ async def monthly_portrait_report(context: ContextTypes.DEFAULT_TYPE):
         await _send_long(_send, f"🖼 *Портрет месяца — {month_name}*\n\n{portrait}")
 
     # отдельное сообщение про радости месяца: список и тёплый комментарий
-    month_rows = get_month_entries(last_month)
+    month_rows = (await asyncio.to_thread(get_month_entries, last_month))
     first = datetime.strptime(last_month + "-01", "%Y-%m-%d")
     days_in_month = ((first + timedelta(days=32)).replace(day=1) - first).days
     if month_rows:
         joy_msg = make_joy_block(month_rows, days_in_month, "Радости месяца")
-        comment = make_joy_comment(month_rows, "прошедший месяц")
+        comment = (await asyncio.to_thread(make_joy_comment, month_rows, "прошедший месяц"))
         if comment:
             joy_msg += "\n\n💛 " + comment
         async def _send_joy(text, parse_mode=None):
@@ -2215,11 +2266,11 @@ async def rates_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         await update.message.reply_text("📊 Собираю курсы...")
-        rates = get_rates()
+        rates = (await asyncio.to_thread(get_rates))
         if not rates:
             await update.message.reply_text("❌ Не удалось получить курсы — источники данных недоступны. Попробуй позже.")
             return
-        prev = _get_yesterday_snapshot()
+        prev = (await asyncio.to_thread(_get_yesterday_snapshot))
         key_rate = await asyncio.to_thread(get_key_rate)
         portfolio = await asyncio.to_thread(get_portfolio_yield)
         await update.message.reply_text(format_rates(rates, prev) + extra_rates_lines(key_rate, portfolio),
@@ -2236,11 +2287,11 @@ async def bybit_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def morning_rates(context: ContextTypes.DEFAULT_TYPE):
-    prev = _get_yesterday_snapshot()
+    prev = (await asyncio.to_thread(_get_yesterday_snapshot))
     key_rate = await asyncio.to_thread(get_key_rate)
     portfolio = await asyncio.to_thread(get_portfolio_yield)
     await context.bot.send_message(chat_id=BYBIT_CHAT_ID,
-                                   text="☀️ *Доброе утро!*\n\n" + format_rates(get_rates(), prev)
+                                   text="☀️ *Доброе утро!*\n\n" + format_rates((await asyncio.to_thread(get_rates)), prev)
                                    + extra_rates_lines(key_rate, portfolio),
                                    parse_mode="Markdown")
 
@@ -2249,41 +2300,41 @@ async def review_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != BYBIT_CHAT_ID:
         return
     await update.message.reply_text("📊 Готовлю обзор за неделю... 🧠")
-    await _send_long(update.message.reply_text, make_market_review("неделю", 7))
+    await _send_long(update.message.reply_text, (await asyncio.to_thread(make_market_review, "неделю", 7)))
 
 
 async def month_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != BYBIT_CHAT_ID:
         return
     await update.message.reply_text("📊 Готовлю обзор за месяц... 🧠")
-    await _send_long(update.message.reply_text, make_market_review("месяц", 30))
+    await _send_long(update.message.reply_text, (await asyncio.to_thread(make_market_review, "месяц", 30)))
 
 
 async def halfyear_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != BYBIT_CHAT_ID:
         return
     await update.message.reply_text("📊 Готовлю обзор за полгода... 🧠")
-    await _send_long(update.message.reply_text, make_market_review("полгода", 182))
+    await _send_long(update.message.reply_text, (await asyncio.to_thread(make_market_review, "полгода", 182)))
 
 
 async def year_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != BYBIT_CHAT_ID:
         return
     await update.message.reply_text("📊 Готовлю обзор за год... 🧠")
-    await _send_long(update.message.reply_text, make_market_review("год", 365))
+    await _send_long(update.message.reply_text, (await asyncio.to_thread(make_market_review, "год", 365)))
 
 
 async def weekly_market_report(context: ContextTypes.DEFAULT_TYPE):
     async def _send(text, parse_mode=None):
         await context.bot.send_message(chat_id=BYBIT_CHAT_ID, text=text, parse_mode=parse_mode)
-    await _send_long(_send, make_market_review("неделю", 7))
+    await _send_long(_send, (await asyncio.to_thread(make_market_review, "неделю", 7)))
 
 
 async def monthly_market_report(context: ContextTypes.DEFAULT_TYPE):
     # шлём только 30-го числа (run_monthly на 30 пропустит короткие месяцы — подстрахуемся днём)
     async def _send(text, parse_mode=None):
         await context.bot.send_message(chat_id=BYBIT_CHAT_ID, text=text, parse_mode=parse_mode)
-    await _send_long(_send, make_market_review("месяц", 30))
+    await _send_long(_send, (await asyncio.to_thread(make_market_review, "месяц", 30)))
 
 
 async def halfyear_market_report(context: ContextTypes.DEFAULT_TYPE):
@@ -2291,7 +2342,7 @@ async def halfyear_market_report(context: ContextTypes.DEFAULT_TYPE):
     if today.month == 7 and today.day == 15:
         async def _send(text, parse_mode=None):
             await context.bot.send_message(chat_id=BYBIT_CHAT_ID, text=text, parse_mode=parse_mode)
-        await _send_long(_send, make_market_review("полгода", 182))
+        await _send_long(_send, (await asyncio.to_thread(make_market_review, "полгода", 182)))
 
 
 async def yearly_market_report(context: ContextTypes.DEFAULT_TYPE):
@@ -2299,7 +2350,7 @@ async def yearly_market_report(context: ContextTypes.DEFAULT_TYPE):
     if today.month == 12 and today.day == 31:
         async def _send(text, parse_mode=None):
             await context.bot.send_message(chat_id=BYBIT_CHAT_ID, text=text, parse_mode=parse_mode)
-        await _send_long(_send, make_market_review("год", 365))
+        await _send_long(_send, (await asyncio.to_thread(make_market_review, "год", 365)))
 
 
 # =====================
@@ -2337,7 +2388,7 @@ async def monthly_movies(context: ContextTypes.DEFAULT_TYPE):
 async def visa_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    visa = load_visa()
+    visa = (await asyncio.to_thread(load_visa))
     text = "🇹🇭 *Визовый будильник*\n\n/set — задать визу\n/vstatus — статус визы\n"
     if visa:
         left = days_left(visa["expiry_date"])
@@ -2373,7 +2424,7 @@ async def enter_expiry(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if expiry <= entry:
             await update.message.reply_text("❌ Дата окончания должна быть позже даты въезда.")
             return ENTER_EXPIRY
-        visa = save_visa(entry_date, text)
+        visa = (await asyncio.to_thread(save_visa, entry_date, text))
         left = days_left(visa["expiry_date"])
         await update.message.reply_text(
             f"✅ *Виза сохранена!*\n\n📅 Въезд: {entry_date}\n🔴 Истекает: *{text}*\n⏳ Срок: {visa['days']} дней\n📊 Осталось: *{left} дн.*\n\nБуду напоминать за 14, 7, 3 и 1 день.",
@@ -2388,7 +2439,7 @@ async def enter_expiry(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def vstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    visa = load_visa()
+    visa = (await asyncio.to_thread(load_visa))
     if not visa:
         await update.message.reply_text("Виза не задана. Используй /set")
         return
@@ -2416,7 +2467,7 @@ async def vstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def check_visa_reminders(context: ContextTypes.DEFAULT_TYPE):
-    visa = load_visa()
+    visa = (await asyncio.to_thread(load_visa))
     if not visa:
         return
     left = days_left(visa["expiry_date"])
@@ -2453,10 +2504,10 @@ async def todoist_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def tasks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    tasks = get_today_tasks()
-    projects_map = _get_projects_map()
-    full = build_tasks_with_motivation(tasks, projects_map, "Задачи на сегодня")
-    inbox_n = get_inbox_count()
+    tasks = (await asyncio.to_thread(get_today_tasks))
+    projects_map = (await asyncio.to_thread(_get_projects_map))
+    full = (await asyncio.to_thread(build_tasks_with_motivation, tasks, projects_map, "Задачи на сегодня"))
+    inbox_n = (await asyncio.to_thread(get_inbox_count))
     if inbox_n > 0:
         full += f"\n\n📥 Во *Входящих* {inbox_n} задач — не забудь разнести их по проектам."
     await _send_long(update.message.reply_text, full)
@@ -2473,7 +2524,7 @@ async def evening_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def inbox_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    all_tasks = _todoist_get_all_tasks()
+    all_tasks = (await asyncio.to_thread(_todoist_get_all_tasks))
     inbox = [t for t in all_tasks if not t.get("due")]
     if not inbox:
         await update.message.reply_text("📥 Inbox пуст!")
@@ -2490,7 +2541,8 @@ async def todoist_handle_message(update: Update, context: ContextTypes.DEFAULT_T
     text = update.message.text.strip()
     if not text:
         return
-    resp = requests.post(
+    resp = await asyncio.to_thread(
+        requests.post,
         f"{TODOIST_API}/tasks",
         headers={"Authorization": f"Bearer {TODOIST_TOKEN}"},
         json={"content": text},
@@ -2505,17 +2557,17 @@ async def todoist_handle_message(update: Update, context: ContextTypes.DEFAULT_T
 async def _send_structured_tasks(context, greeting):
     """Собирает задачи по блокам, добавляет мотивацию и напоминание про Входящие.
     В авторассылках показываем только красный (4) и оранжевый/жёлтый (3) приоритет — чтобы не перегружать."""
-    tasks = get_today_tasks()
+    tasks = (await asyncio.to_thread(get_today_tasks))
     urgent = [t for t in tasks if t.get("priority", 1) in (3, 4)]
-    projects_map = _get_projects_map()
+    projects_map = (await asyncio.to_thread(_get_projects_map))
 
     if not urgent:
         full = f"✅ *{greeting}*\n\nСрочных задач (🔴🟡) на сегодня нет — можно выдохнуть. Остальное смотри в /tasks."
     else:
-        full = build_tasks_with_motivation(urgent, projects_map, greeting)
+        full = (await asyncio.to_thread(build_tasks_with_motivation, urgent, projects_map, greeting))
 
     # Напоминание разнести Входящие
-    inbox_n = get_inbox_count()
+    inbox_n = (await asyncio.to_thread(get_inbox_count))
     if inbox_n > 0:
         full += f"\n\n📥 Во *Входящих* {inbox_n} задач — не забудь разнести их по проектам."
 
@@ -2536,20 +2588,18 @@ async def afternoon_tasks(context: ContextTypes.DEFAULT_TYPE):
 
 async def evening_summary(context: ContextTypes.DEFAULT_TYPE):
     """21:00 — похвала за выполненное сегодня + задачи на завтра."""
-    completed = get_completed_today()
-    tomorrow = get_tomorrow_tasks()
+    completed = (await asyncio.to_thread(get_completed_today))
+    tomorrow = (await asyncio.to_thread(get_tomorrow_tasks))
 
     # Похвала за выполненное (каждый раз разная, через Gemini)
     if completed:
         done_list = "\n".join(f"- {t.get('content', '')}" for t in completed)
-        praise = _ask_claude(
-            "Человек сегодня выполнил эти задачи:\n"
+        praise = (await asyncio.to_thread(_ask_claude, "Человек сегодня выполнил эти задачи:\n"
             f"{done_list}\n\n"
             "Похвали его искренне и по-человечески за сделанное (3-4 предложения). "
             "Отметь конкретные дела, без шаблонов и пафоса. Тёплый, живой тон, на «ты». "
             "Без markdown-заголовков.",
-            max_tokens=500,
-        )
+            max_tokens=500,))
         text = "🌙 *Итоги дня*\n\n"
         text += f"Сегодня сделано ({len(completed)}):\n"
         for t in completed:
@@ -2583,7 +2633,7 @@ async def evening_summary(context: ContextTypes.DEFAULT_TYPE):
 
 async def deadline_reminder(context: ContextTypes.DEFAULT_TYPE):
     """Каждые 30 минут проверяем задачи с дедлайном через ~1 час."""
-    tasks = get_tasks_due_in_one_hour()
+    tasks = (await asyncio.to_thread(get_tasks_due_in_one_hour))
     if not tasks:
         return
     for task in tasks:
@@ -2653,7 +2703,7 @@ def get_birthday_tasks() -> list:
 async def check_birthday_reminders(context: ContextTypes.DEFAULT_TYPE):
     """Ежедневно в 09:00 — напоминания за 7, 1 и 0 дней до ДР."""
     today = datetime.now(TIMEZONE).date()
-    for task in get_birthday_tasks():
+    for task in (await asyncio.to_thread(get_birthday_tasks)):
         due = task.get("due")
         if not due:
             continue
@@ -2693,7 +2743,7 @@ async def birthdays_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     today = datetime.now(TIMEZONE).date()
     upcoming = []
-    for task in get_birthday_tasks():
+    for task in (await asyncio.to_thread(get_birthday_tasks)):
         due = task.get("due")
         if not due:
             continue
@@ -2730,7 +2780,7 @@ async def birthdays_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def savings_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    balance = load_savings()
+    balance = (await asyncio.to_thread(load_savings))
     text = "💰 *Трекер накоплений*\n\nКоманды:\n/balance — текущий баланс\n\nПополнение: напиши `+100`\nСписание: напиши `-50`\n\n"
     text += format_progress(balance)
     await update.message.reply_text(text, parse_mode="Markdown")
@@ -2739,7 +2789,7 @@ async def savings_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    balance = load_savings()
+    balance = (await asyncio.to_thread(load_savings))
     await update.message.reply_text(format_progress(balance), parse_mode="Markdown")
 
 
@@ -2755,12 +2805,12 @@ async def savings_handle_message(update: Update, context: ContextTypes.DEFAULT_T
     except ValueError:
         await update.message.reply_text("❌ Неверный формат. Напиши `+100` или `-50`", parse_mode="Markdown")
         return
-    old_balance = load_savings()
+    old_balance = (await asyncio.to_thread(load_savings))
     new_balance = old_balance + amount
     if new_balance < 0:
         await update.message.reply_text("❌ Баланс не может быть отрицательным.")
         return
-    save_savings_balance(new_balance)
+    (await asyncio.to_thread(save_savings_balance, new_balance))
     if old_balance < SAVINGS_GOAL and new_balance >= SAVINGS_GOAL:
         await update.message.reply_text(f"🎉🏆 *ЦЕЛЬ ДОСТИГНУТА!* 🏆🎉\n\nТы накопил `{new_balance:.2f} USDT`!\n\nЭто невероятно! Дисциплина и терпение работают. Ты заслужил это! 🚀💪", parse_mode="Markdown")
         return
@@ -2772,7 +2822,7 @@ async def savings_handle_message(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def weekly_savings_report(context: ContextTypes.DEFAULT_TYPE):
-    balance = load_savings()
+    balance = (await asyncio.to_thread(load_savings))
     motivation = random.choice(MOTIVATIONS)
     text = "📅 *Еженедельный отчёт по накоплениям*\n\n" + format_progress(balance) + f"\n\n_{motivation}_"
     await context.bot.send_message(chat_id=MY_CHAT_ID, text=text, parse_mode="Markdown")
@@ -2811,7 +2861,7 @@ async def books_handle_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     if context.user_data.get("waiting_topic"):
         topic = update.message.text.strip()
-        save_monthly_topic(topic)
+        (await asyncio.to_thread(save_monthly_topic, topic))
         context.user_data.pop("waiting_topic", None)
         await update.message.reply_text(f"✅ Тема месяца: *{topic}*\n\nИщу лучшие книги...", parse_mode="Markdown")
         await send_recommendations(context.bot, MY_CHAT_ID, topic)
@@ -2842,6 +2892,7 @@ async def weekly_ask(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     context.user_data["weekly_answers"] = {}
     context.user_data["week"] = get_current_week()
+    context.user_data["mode"] = "week"
     await update.message.reply_text(WEEKLY_QUESTIONS[0], parse_mode="Markdown")
     return WQ1
 
@@ -2853,34 +2904,34 @@ def _autosave_week(context):
 
 async def weekly_q1(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["weekly_answers"]["summary"] = update.message.text
-    _autosave_week(context)
+    (await asyncio.to_thread(_autosave_week, context))
     await update.message.reply_text(WEEKLY_QUESTIONS[1])
     return WQ2
 
 async def weekly_q2(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["weekly_answers"]["worries"] = update.message.text
-    _autosave_week(context)
+    (await asyncio.to_thread(_autosave_week, context))
     await update.message.reply_text(WEEKLY_QUESTIONS[2])
     return WQ3
 
 async def weekly_q3(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["weekly_answers"]["joys"] = update.message.text
-    _autosave_week(context)
+    (await asyncio.to_thread(_autosave_week, context))
     await update.message.reply_text(WEEKLY_QUESTIONS[3])
     return WQ4
 
 async def weekly_q4(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["weekly_answers"]["gratitude"] = update.message.text
-    _autosave_week(context)
+    (await asyncio.to_thread(_autosave_week, context))
     await update.message.reply_text(WEEKLY_QUESTIONS[4])
     return WQ5
 
 async def weekly_q5(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["weekly_answers"]["regrets"] = update.message.text
-    _autosave_week(context)
+    (await asyncio.to_thread(_autosave_week, context))
     
     # Показываем прошлонедельный план если есть
-    last_plan = get_last_week_plan()
+    last_plan = (await asyncio.to_thread(get_last_week_plan))
     if last_plan:
         await update.message.reply_text(
             f"📋 *Твои планы на эту неделю были:*\n\n{last_plan}\n\n✅ Удалось выполнить? Напиши коротко.",
@@ -2896,7 +2947,7 @@ async def weekly_q5(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def weekly_q6(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["weekly_answers"]["plan_review"] = update.message.text
-    _autosave_week(context)
+    (await asyncio.to_thread(_autosave_week, context))
     await update.message.reply_text(
         "🗓 *Какие планы ставишь на следующую неделю?*\n\nНапиши список целей.",
         parse_mode="Markdown"
@@ -2907,14 +2958,14 @@ async def weekly_q7(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["weekly_answers"]["plan"] = update.message.text
     week = context.user_data["week"]
     answers = context.user_data["weekly_answers"]
-    save_weekly_entry(week, answers)
+    (await asyncio.to_thread(save_weekly_entry, week, answers))
     await update.message.reply_text(
         f"✅ *Итоги недели сохранены!*\n\nГотовлю сводку за неделю... 🧠",
         parse_mode="Markdown"
     )
     # отдельный блок радостей недели: список по дням, без AI
-    await update.message.reply_text(make_joy_block(get_week_journal(), 7, "Радости недели"))
-    summary = make_weekly_ai_summary(answers)
+    await update.message.reply_text(make_joy_block((await asyncio.to_thread(get_week_journal)), 7, "Радости недели"))
+    summary = (await asyncio.to_thread(make_weekly_ai_summary, answers))
     if summary:
         await _send_long(update.message.reply_text, f"📊 *Твоя неделя — взгляд со стороны*\n\n{summary}")
     await update.message.reply_text("Хорошей следующей недели! 💪")
@@ -2938,7 +2989,7 @@ async def weekly_reminder(context: ContextTypes.DEFAULT_TYPE):
 
 async def monday_plan_reminder(context: ContextTypes.DEFAULT_TYPE):
     """Понедельник 08:00 — план на неделю."""
-    plan = get_weekly_plan(get_current_week())
+    plan = (await asyncio.to_thread(get_weekly_plan, get_current_week()))
     if plan:
         await context.bot.send_message(
             chat_id=MY_CHAT_ID,
@@ -2957,12 +3008,14 @@ async def monday_plan_reminder(context: ContextTypes.DEFAULT_TYPE):
 
 async def main():
     # Инициализируем базу данных
-    init_db()
+    (await asyncio.to_thread(init_db))
 
     # Бот саморефлексии
     reflection_app = Application.builder().token(BOT_TOKEN).build()
     conv_handler = ConversationHandler(
-        entry_points=[CommandHandler("ask", ask)],
+        # текст вне опроса продолжает рефлексию с места остановки (если бот перезапускался)
+        entry_points=[CommandHandler("ask", ask),
+                      MessageHandler(filters.TEXT & ~filters.COMMAND, resume_reflection)],
         states={
             Q1: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_q1)],
             Q_MOOD: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_mood)],
@@ -2973,8 +3026,11 @@ async def main():
             Q4: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_q4)],
             Q5: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_plan_review)],
         },
-        fallbacks=[CommandHandler("cancel", cancel), CommandHandler("week", _end_silently)],
-        allow_reentry=True,  # повторный /ask начинает опрос заново, а не игнорируется
+        # повторный /ask посреди опроса начинает заново (через fallbacks: allow_reentry включать нельзя,
+        # иначе текстовая точка входа перехватывала бы каждый ответ)
+        fallbacks=[CommandHandler("cancel", cancel), CommandHandler("ask", ask),
+                   CommandHandler("week", _end_silently)],
+        allow_reentry=False,
     )
     weekly_conv = ConversationHandler(
         entry_points=[CommandHandler("week", weekly_ask)],
