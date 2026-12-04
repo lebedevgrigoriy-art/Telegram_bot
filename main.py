@@ -1,17 +1,18 @@
 """
-Главный файл запуска. Объединяет все боты в один процесс.
-Каждый бот-модуль предоставляет async-функцию main(), возвращающую список Application.
-Если один модуль падает при сборке — остальные всё равно стартуют.
+Главный файл запуска всех ботов.
+
+Каждый модуль работает в своём потоке со своим циклом событий:
+если один бот подвис на медленном запросе (Gemini, Мосбиржа, YouTube),
+остальные продолжают отвечать. Если модуль не нашёлся или упал при запуске,
+остальные всё равно работают.
 """
 import asyncio
+import importlib
 import logging
+import threading
+import time
 
 from telegram import Update
-
-import bot as core_bots          # существующие боты (рефлексия, курсы, кино, виза, todoist, накопления, книги)
-import podcast_bot               # подкаст-дайджест
-import wishlist_bot              # вишлист
-import portfolio_bot             # портфель ИИС: сверка, алерты, купоны, эмитенты
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -19,43 +20,50 @@ logging.basicConfig(
 )
 logger = logging.getLogger("main")
 
-# Список модулей. Чтобы добавить нового бота — просто допиши сюда его модуль.
+# Чтобы добавить нового бота: допиши сюда (название, имя файла без .py)
 MODULES = [
-    ("core", core_bots),
-    ("podcast", podcast_bot),
-    ("wishlist", wishlist_bot),
-    ("portfolio", portfolio_bot),
+    ("core", "bot"),                # рефлексия, курсы, кино, виза, Todoist, накопления, книги
+    ("podcast", "podcast_bot"),     # подкасты
+    ("wishlist", "wishlist_bot"),   # вишлист
+    ("portfolio", "portfolio_bot"), # портфель ИИС
 ]
 
 
-async def main():
-    all_apps = []
-
-    # Собираем приложения из каждого модуля. Падение одного не валит остальные.
-    for name, module in MODULES:
-        try:
-            apps = await module.main()
-            all_apps.extend(apps)
-            logger.info(f"Модуль '{name}' собран: {len(apps)} ботов.")
-        except Exception as e:
-            logger.error(f"Модуль '{name}' не запустился: {e}")
-
-    if not all_apps:
-        logger.error("Ни один бот не собрался. Выход.")
-        return
-
-    # Запускаем все приложения
-    for app in all_apps:
+async def run_module(name: str, module_name: str):
+    module = importlib.import_module(module_name)
+    apps = await module.main()
+    started = 0
+    for app in apps:
         try:
             await app.initialize()
             await app.start()
             await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+            started += 1
         except Exception as e:
-            logger.error(f"Ошибка запуска бота: {e}")
+            logger.error(f"[{name}] бот не запустился: {e}")
+    logger.info(f"[{name}] запущено ботов: {started} из {len(apps)}")
+    if started:
+        await asyncio.Event().wait()   # работаем, пока жив процесс
 
-    logger.info(f"Запущено ботов: {len(all_apps)}.")
-    await asyncio.Event().wait()
+
+def module_thread(name: str, module_name: str):
+    try:
+        asyncio.run(run_module(name, module_name))
+    except Exception as e:
+        logger.exception(f"Модуль '{name}' остановился: {e}")
+
+
+def main():
+    threads = []
+    for name, module_name in MODULES:
+        t = threading.Thread(target=module_thread, args=(name, module_name), name=name, daemon=True)
+        t.start()
+        threads.append(t)
+    # главный поток просто ждёт; если упали все модули, выходим, и Railway перезапустит сервис
+    while any(t.is_alive() for t in threads):
+        time.sleep(30)
+    logger.error("Все модули остановились. Выход.")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
