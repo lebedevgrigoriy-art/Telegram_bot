@@ -227,8 +227,8 @@ def get_positions() -> tuple[list, float]:
 # 1. ЕЖЕНЕДЕЛЬНАЯ СВЕРКА
 # =====================
 
-def coupon_rate(ticker: str) -> float | None:
-    """Годовой купон на одну облигацию, ₽: ближайший известный купон × число выплат в год."""
+def coupon_info(ticker: str) -> tuple[float, int, float] | None:
+    """(купон на одну облигацию ₽, купонный период в днях, годовой купон ₽): ближайший известный купон × выплат в год."""
     try:
         coupons, _ = moex_bondization(ticker)
     except Exception as e:
@@ -246,7 +246,13 @@ def coupon_rate(ticker: str) -> float | None:
     days = [(datetime.strptime(b, "%Y-%m-%d") - datetime.strptime(a, "%Y-%m-%d")).days
             for (a, _), (b, _) in zip(dated, dated[1:])]
     period = sorted(days)[len(days) // 2] or 182   # медиана купонного периода в днях
-    return value * 365 / period
+    return value, period, value * 365 / period
+
+
+def coupon_rate(ticker: str) -> float | None:
+    """Годовой купон на одну облигацию, ₽."""
+    info = coupon_info(ticker)
+    return info[2] if info else None
 
 
 DEPOSIT_TYPES = {"OPERATION_TYPE_INPUT", "OPERATION_TYPE_INPUT_SWIFT", "OPERATION_TYPE_INPUT_ACQUIRING",
@@ -378,16 +384,18 @@ def fact_12m(ops: list) -> dict | None:
     if days < 7:
         return None
 
-    coupons = sum(_q(o.get("payment")) for o in ops
-                  if o.get("operationType") in COUPON_TYPES and _op_day(o) >= period_start)
-    coupons += sum(_q(o.get("payment")) for o in ops   # налог приходит с минусом
-                   if o.get("operationType") in COUPON_TAX_TYPES and _op_day(o) >= period_start)
+    coupons_gross = sum(_q(o.get("payment")) for o in ops
+                        if o.get("operationType") in COUPON_TYPES and _op_day(o) >= period_start)
+    tax = sum(_q(o.get("payment")) for o in ops   # налог приходит с минусом
+              if o.get("operationType") in COUPON_TAX_TYPES and _op_day(o) >= period_start)
+    coupons = coupons_gross + tax
     # НКД, доплаченный продавцам при покупках: это не доход, а возврат своих же денег в следующем купоне
     nkd_paid = sum(abs(_q(o.get("accruedInt"))) for o in ops
                    if o.get("operationType") in BUY_TYPES and _op_day(o) >= period_start)
     earned = coupons - nkd_paid
 
-    redemption_gain = sum(r["gain_window"] for r in redemptions(ops, period_start))
+    redeemed = redemptions(ops, period_start)
+    redemption_gain = sum(r["gain_window"] for r in redeemed)
 
     # сколько денег в среднем было вложено за период (по дням)
     total = 0.0
@@ -399,8 +407,16 @@ def fact_12m(ops: list) -> dict | None:
         return None
     k = 365 / days   # если счёту меньше года, приводим к году
     return {
+        "coupons_gross": coupons_gross,
+        "tax": tax,
         "coupons": coupons,
         "nkd_paid": nkd_paid,
+        "avg_invested": avg_invested,
+        "period_start": period_start,
+        "period_end": today,
+        "days": days,
+        "k": k,
+        "redeemed": redeemed,
         "earned": earned,
         "gain": redemption_gain,
         "coupon_pct": earned / avg_invested * 100 * k,
@@ -517,15 +533,26 @@ def num(x: float) -> str:
     return pct(x).lstrip("+").rstrip("%")
 
 
+def _signed(x: float) -> str:
+    return ("+" if x >= 0 else "") + rub(x)
+
+
+def _why(text: str) -> str:
+    """Строка пояснения под цифрой."""
+    return f"<i>ℹ️ {text}</i>\n"
+
+
 def build_weekly_report() -> str:
     positions, cash = get_positions()
     if not positions:
         return "💼 В портфеле пока нет бумаг."
 
+    today_s = datetime.now(MOSCOW).strftime("%Y-%m-%d")
     cards = []
     for p in positions:
         head = f"<b>{esc(p['name'])}</b> · {p['qty']:g} шт"
         body = [f"Куплено по {price(p['avg'])} · сейчас {price(p['cur'])}"]
+        why = ""
         if p["type"] == "bond":
             try:
                 dates = [d for d, v in moex_bondization(p["ticker"])[1] if d]
@@ -533,22 +560,25 @@ def build_weekly_report() -> str:
                     head += " · до " + datetime.strptime(max(dates), "%Y-%m-%d").strftime("%m.%Y")
             except Exception:
                 pass
-            parts = []
-            annual = coupon_rate(p["ticker"])
             try:
-                today_s = datetime.now(MOSCOW).strftime("%Y-%m-%d")
                 face = sum(v for d, v in moex_bondization(p["ticker"])[1] if d and d >= today_s and v) or 1000
             except Exception:
                 face = 1000
-            if annual:
+            info = coupon_info(p["ticker"])
+            if info:
+                value, period, annual = info
                 # ставка купона: сколько платит в год от номинала (свойство самой облигации)
-                parts.append(f"Ставка купона {num(annual / face * 100)}%")
+                parts = [f"Ставка купона {num(annual / face * 100)}%"]
                 if p["avg"]:
                     # те же купоны, но от твоей цены покупки
                     parts.append(f"к вложенным <b>{num(annual / p['avg'] * 100)}%</b>")
-            if parts:
                 body.append(" · ".join(parts))
-        cards.append(head + "\n" + "\n".join(body))
+                face_txt = (f"номинала {price(face)}" if abs(face - 1000) < 0.01
+                            else f"оставшегося номинала {price(face)} (часть уже вернули)")
+                why = (f"Купон {price(value)} каждые {period} дн ≈ {price(round(annual, 2))} в год: "
+                       f"{num(annual / face * 100)}% от {face_txt}"
+                       + (f" и {num(annual / p['avg'] * 100)}% от твоей цены покупки {price(p['avg'])}." if p["avg"] else "."))
+        cards.append(head + "\n" + "\n".join(body) + ("\n" + _why(why).rstrip("\n") if why else ""))
 
     try:
         ops = all_operations()
@@ -563,9 +593,13 @@ def build_weekly_report() -> str:
     fr = fact_result(value_now, ops) if ops is not None else None
     if fr:
         net, result, yearly = fr
-        text += (f"💰 <b>Результат: {'+' if result >= 0 else ''}{rub(result)} ({pct(result / net * 100)})"
+        text += (f"💰 <b>Результат: {_signed(result)} ({pct(result / net * 100)})"
                  + (f" · {num(yearly)}% годовых" if yearly is not None else "") + "</b>\n"
                  f"Внёс {rub(net)} → сейчас {rub(value_now)}\n")
+        text += _why(f"{rub(value_now)} − {rub(net)} = {_signed(result)}, это {pct(result / net * 100)} от внесённого. "
+                     "Внёс: все пополнения счёта минус выводы. Сейчас: бумаги по текущей цене с НКД плюс свободные деньги."
+                     + (f" {num(yearly)}% годовых: тот же результат в пересчёте на год с учётом того, когда ты вносил деньги. "
+                        "Сюда входит всё: купоны, погашения и изменение цен бумаг." if yearly is not None else ""))
     else:
         text += f"💰 <b>Сейчас на счёте {rub(value_now)}</b>\n"
     if cash >= 1000:
@@ -573,14 +607,46 @@ def build_weekly_report() -> str:
 
     f12 = fact_12m(ops) if ops else None
     if f12:
-        year = "за год" if not f12 or f12["months"] >= 12 else f"за {f12['months']} мес, в пересчёте на год"
-        text += "\n📈 <b>Доходность, % годовых</b>\n"
-        text += (f"• Купоны {year}: <b>{num(f12['coupon_pct'])}%</b> "
-                 f"{'✅' if f12['coupon_pct'] >= 20 else '⏳'} цель 20%\n"
-                 f"• С погашениями {year}: {num(f12['coupon_pct'] + f12['gain_pct'])}%\n")
-    if f12:
-        text += (f"\n💵 Купоны: {rub(f12['earned'])} {year}, "
-                 f"≈ {rub(f12['earned'] / max(min(f12['months'], 12), 1))} в месяц\n")
+        d1, d2 = f12["period_start"].strftime("%d.%m.%Y"), f12["period_end"].strftime("%d.%m.%Y")
+        full_year = f12["months"] >= 12
+        span = "за 12 мес" if full_year else f"за {f12['months']} мес"
+        text += (f"\n📈 <b>Доходность, % годовых, {span}: с {d1} по {d2}</b>"
+                 + ("" if full_year else "\n(счёт моложе года, поэтому пересчитываю на год)") + "\n")
+
+        avg = f12["avg_invested"]
+        scale = "" if abs(f12["k"] - 1) < 0.01 else f" и пересчитываю на год (365 / {f12['days']} дн)"
+        text += (f"• Купоны: <b>{num(f12['coupon_pct'])}%</b> "
+                 f"{'✅' if f12['coupon_pct'] >= 20 else '⏳'} цель 20%\n")
+        got = f"Пришло купонов {rub(f12['coupons_gross'])}"
+        if f12["tax"]:
+            got += f", налог {rub(f12['tax'])}"
+        if f12["nkd_paid"]:
+            got += f", минус {rub(f12['nkd_paid'])} НКД, который ты доплатил продавцам при покупках"
+        text += _why(f"{got}: итого {rub(f12['earned'])}. Делю на {rub(avg)}: столько в среднем было вложено "
+                     f"за этот период (деньги ты добавлял постепенно, поэтому беру среднее){scale}. "
+                     f"{rub(f12['earned'])} / {rub(avg)} = {num(f12['coupon_pct'])}%.")
+
+        total_pct = f12["coupon_pct"] + f12["gain_pct"]
+        text += f"• С погашениями: {num(total_pct)}%\n"
+        if f12["redeemed"]:
+            lines = []
+            for r in f12["redeemed"]:
+                line = (f"{esc(figi_name(r['figi']))}: вернули {rub(r['returned'])}, "
+                        f"платил {rub(r['paid'])} → {_signed(r['gain'])}")
+                if abs(r["gain"] - r["gain_window"]) >= 1:
+                    line += f" (в этот период засчитано {_signed(r['gain_window'])}: бумага была у тебя и раньше)"
+                lines.append(line)
+            text += _why(f"К купонам {rub(f12['earned'])} добавляю итог по погашениям: {_signed(f12['gain'])}. "
+                         f"{rub(f12['earned'] + f12['gain'])} / {rub(avg)} = {num(total_pct)}%.")
+            text += "".join(f"<i>   {l}</i>\n" for l in lines)
+        else:
+            text += _why("Полных погашений за этот период не было, поэтому цифра совпадает с купонами.")
+
+        months = max(min(f12["months"], 12), 1)
+        text += f"\n💵 Купоны: {rub(f12['earned'])} {span}, ≈ {rub(f12['earned'] / months)} в месяц\n"
+        text += _why(f"Те же {rub(f12['earned'])}, что в строке про купоны, делённые на {months} мес.")
+
+    text += "\n" + _why("По бумагам: куплено по = средняя цена твоих покупок без НКД, сейчас = цена на бирже.")
     return text + "\n" + "\n\n".join(cards)
 
 
