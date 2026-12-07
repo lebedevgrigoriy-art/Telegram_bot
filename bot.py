@@ -9,10 +9,12 @@ import pytz
 import asyncio
 # Supabase через REST API
 
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
+    CallbackQueryHandler,
     MessageHandler,
     filters,
     ContextTypes,
@@ -34,8 +36,6 @@ BYBIT_BOT_TOKEN = os.environ.get("BYBIT_BOT_TOKEN")
 BYBIT_CHAT_ID = int(os.environ.get("BYBIT_CHAT_ID"))
 CINEMA_BOT_TOKEN = os.environ.get("CINEMA_BOT_TOKEN")
 VISA_BOT_TOKEN = os.environ.get("VISA_BOT_TOKEN")
-TODOIST_BOT_TOKEN = os.environ.get("TODOIST_BOT_TOKEN")
-TODOIST_TOKEN = os.environ.get("TODOIST_TOKEN")
 SAVINGS_BOT_TOKEN = os.environ.get("SAVINGS_BOT_TOKEN")
 BOOKS_BOT_TOKEN = os.environ.get("BOOKS_BOT_TOKEN")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -50,8 +50,6 @@ TMDB_API_KEY = os.environ.get("TMDB_API_KEY")
 OMDB_API_KEY = os.environ.get("OMDB_API_KEY")
 KP_API_KEY = os.environ.get("KP_API_KEY")
 
-SAVINGS_GOAL = 10000
-TODOIST_API = "https://api.todoist.com/api/v1"
 
 Q1, Q_MOOD, Q2, Q_SELF, Q_JOY, Q3, Q4, Q5 = range(8)
 ENTER_DATE, ENTER_EXPIRY = range(2)
@@ -471,29 +469,136 @@ def days_left(expiry_date_str):
 # НАКОПЛЕНИЯ
 # =====================
 
-def load_savings():
-    rows = sb_get("savings", {"id": "eq.1"})
-    return rows[0]["balance"] if rows else 0
+# Кошельки наличных: код (он же колонка в таблице savings), значок, название, цель
+SAVINGS_WALLETS = [
+    ("thb", "฿", "Баты", 20000),
+    ("usd", "$", "Доллары", 5000),
+    ("eur", "€", "Евро", 5000),
+]
+WALLET = {code: (sign, name, goal) for code, sign, name, goal in SAVINGS_WALLETS}
+WALLET_GOAL_TITLE = {"thb": "ПО БАТАМ", "usd": "ПО ДОЛЛАРАМ", "eur": "ПО ЕВРО"}
+# По каким словам и значкам узнаём валюту в сообщении
+CURRENCY_ALIASES = [
+    ("thb", ("฿", "thb", "baht", "бат")),
+    ("usd", ("$", "usd", "долл", "доллар", "бакс", "dollar")),
+    ("eur", ("€", "eur", "евро", "euro")),
+]
+# От сильной валюты к слабой: курс обмена показываем как "1 сильной = X слабой"
+CURRENCY_STRENGTH = ["eur", "usd", "thb"]
+_MONEY_RE = re.compile(r"(\d[\d\s]*(?:[.,]\d+)?)\s*(тыс\w*|к|k)?(?![a-zа-яё])", re.IGNORECASE)
 
 
-def save_savings_balance(balance):
-    sb_upsert("savings", {"id": 1, "balance": balance})
+class SavingsColumnsMissing(Exception):
+    """В таблице savings ещё нет колонок thb, usd, eur."""
 
 
-def format_progress(balance, goal=SAVINGS_GOAL):
-    pct = min(100, int(balance / goal * 100))
-    filled = int(pct / 5)
-    bar = "█" * filled + "░" * (20 - filled)
-    remaining = max(0, goal - balance)
-    return "\n".join([
-        "💰 *Накопления*",
-        "",
-        f"`[{bar}]`",
-        f"📊 {pct}% выполнено",
-        f"💵 Накоплено: `{balance:.2f} USDT`",
-        f"🎯 Цель: `{goal} USDT`",
-        f"⏳ Осталось: `{remaining:.2f} USDT`",
-    ])
+def detect_currency(text: str):
+    t = text.lower()
+    for code, words in CURRENCY_ALIASES:
+        if any(w in t for w in words):
+            return code
+    return None
+
+
+def parse_money(text: str):
+    """'+20 000 бат' -> (20000.0, 'thb'). Валюта None, если не указана; сумма None, если числа нет."""
+    m = _MONEY_RE.search(text)
+    if not m:
+        return None, None
+    amount = float(re.sub(r"\s", "", m.group(1)).replace(",", "."))
+    mult = (m.group(2) or "").lower()
+    if mult in ("к", "k") or mult.startswith("тыс"):
+        amount *= 1000
+    return amount, detect_currency(text)
+
+
+def fmt_money(x: float) -> str:
+    s = f"{x:,.2f}".replace(",", " ").replace(".", ",")
+    return s[:-3] if s.endswith(",00") else s
+
+
+def load_wallets() -> dict:
+    """Остатки по кошелькам. Если база не ответила, бросаем ошибку:
+    нельзя принять сбой за ноль и потом перезаписать настоящие суммы."""
+    resp = requests.get(f"{SUPABASE_URL}/rest/v1/savings", headers=sb_headers(),
+                        params={"id": "eq.1"}, timeout=10)
+    resp.raise_for_status()
+    rows = resp.json()
+    row = rows[0] if rows else {}
+    if row and any(code not in row for code in WALLET):
+        raise SavingsColumnsMissing()
+    return {code: float(row.get(code) or 0) for code in WALLET}
+
+
+def save_wallets(wallets: dict) -> bool:
+    # balance (старый USDT) держим нулём: колонка осталась в таблице, но больше не используется
+    return sb_upsert("savings", {"id": 1, "balance": 0, **{c: round(v, 2) for c, v in wallets.items()}})
+
+
+def _bar(pct: float) -> str:
+    filled = max(0, min(10, int(pct // 10)))
+    return "█" * filled + "░" * (10 - filled)
+
+
+def format_progress(wallets: dict) -> str:
+    lines = ["💰 *Накопления*"]
+    for code, sign, name, goal in SAVINGS_WALLETS:
+        bal = wallets.get(code, 0)
+        pct = bal / goal * 100
+        left = max(0, goal - bal)
+        lines += [
+            "",
+            f"{sign} *{name}*",
+            f"`[{_bar(pct)}]` {min(100, int(pct))}%",
+            f"{fmt_money(bal)} из {fmt_money(goal)} {sign}"
+            + (f", осталось {fmt_money(left)}" if left else " ✅"),
+        ]
+    return "\n".join(lines)
+
+
+def exchange_rate_text(from_code: str, given: float, to_code: str, got: float) -> str:
+    strong, weak = sorted([(from_code, given), (to_code, got)], key=lambda p: CURRENCY_STRENGTH.index(p[0]))
+    rate = weak[1] / strong[1]
+    digits = 2 if weak[0] == "thb" else 3
+    return f"1 {WALLET[strong[0]][0]} = {rate:.{digits}f}".replace(".", ",") + f" {WALLET[weak[0]][0]}"
+
+
+def goals_crossed(old: dict, new: dict) -> list:
+    return [c for c in WALLET if old[c] < WALLET[c][2] <= new[c]]
+
+
+def goal_message(code: str, wallets: dict) -> str:
+    sign = WALLET[code][0]
+    return (f"🎉🏆 *ЦЕЛЬ {WALLET_GOAL_TITLE[code]} ДОСТИГНУТА!* 🏆🎉\n\n"
+            f"Ты накопил `{fmt_money(wallets[code])} {sign}`!\n\n"
+            "Это невероятно! Дисциплина и терпение работают. Ты заслужил это! 🚀💪")
+
+
+def savings_change(code: str, amount: float):
+    """Пополнение (amount > 0) или списание (amount < 0). Возвращает (старые, новые) остатки или текст ошибки."""
+    wallets = load_wallets()
+    old = dict(wallets)
+    new_value = wallets[code] + amount
+    if new_value < -0.005:
+        sign, name, _ = WALLET[code]
+        return f"❌ Столько нет: в кошельке {name} сейчас {fmt_money(wallets[code])} {sign}."
+    wallets[code] = max(0.0, new_value)
+    if not save_wallets(wallets):
+        return "⚠️ Не сохранилось: нет связи с базой. Попробуй через минуту."
+    return old, wallets
+
+
+def savings_exchange(from_code: str, given: float, to_code: str, got: float):
+    wallets = load_wallets()
+    old = dict(wallets)
+    if wallets[from_code] + 0.005 < given:
+        sign, name, _ = WALLET[from_code]
+        return f"❌ Столько нет: в кошельке {name} сейчас {fmt_money(wallets[from_code])} {sign}."
+    wallets[from_code] = max(0.0, wallets[from_code] - given)
+    wallets[to_code] += got
+    if not save_wallets(wallets):
+        return "⚠️ Не сохранилось: нет связи с базой. Попробуй через минуту."
+    return old, wallets
 
 
 # =====================
@@ -511,6 +616,14 @@ def save_monthly_topic(topic):
     sb_upsert("books_topic", {"month": month, "topic": topic}, on_conflict="month")
 
 
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+
+
+def _gemini_headers() -> dict:
+    # ключ передаём заголовком, а не в адресе: адрес целиком попадает в логи при ошибке связи
+    return {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
+
+
 def _ask_claude(prompt: str, max_tokens: int = 2000) -> str:
     """Запрос к Gemini (имя оставлено прежним для совместимости). Повтор при пустом ответе."""
     if not GEMINI_API_KEY:
@@ -518,8 +631,8 @@ def _ask_claude(prompt: str, max_tokens: int = 2000) -> str:
     for attempt in range(2):
         try:
             resp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
-                headers={"Content-Type": "application/json"},
+                GEMINI_URL,
+                headers=_gemini_headers(),
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
                     "generationConfig": {
@@ -551,8 +664,8 @@ def _ask_gemini_grounded(prompt: str, max_tokens: int = 12000) -> str:
     for attempt in range(2):
         try:
             resp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
-                headers={"Content-Type": "application/json"},
+                GEMINI_URL,
+                headers=_gemini_headers(),
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
                     "tools": [{"google_search": {}}],
@@ -1598,353 +1711,6 @@ async def send_movies(bot, chat_id, period_label="недели"):
 
 
 # =====================
-# TODOIST
-# =====================
-
-def _todoist_get_all_tasks() -> list:
-    """Получаем ВСЕ активные задачи из Todoist (с пагинацией по cursor)."""
-    all_tasks = []
-    cursor = None
-    for _ in range(20):  # до 20 страниц (защита от бесконечного цикла)
-        params = {"limit": 200}
-        if cursor:
-            params["cursor"] = cursor
-        resp = requests.get(
-            f"{TODOIST_API}/tasks",
-            headers={"Authorization": f"Bearer {TODOIST_TOKEN}"},
-            params=params,
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            logger.error(f"Todoist tasks error: {resp.status_code} {resp.text}")
-            break
-        data = resp.json()
-        if isinstance(data, dict):
-            page = [t for t in data.get("results", []) if isinstance(t, dict)]
-            cursor = data.get("next_cursor")
-        else:
-            page = [t for t in data if isinstance(t, dict)] if isinstance(data, list) else []
-            cursor = None
-        all_tasks.extend(page)
-        if not cursor:
-            break
-    logger.info(f"Todoist tasks loaded (all pages): {len(all_tasks)}")
-    return all_tasks
-
-
-def _parse_due_date(due: dict) -> str:
-    """Возвращает строку даты YYYY-MM-DD из поля due."""
-    return str(due.get("date", ""))[:10]
-
-
-def _parse_due_time(due: dict):
-    """Возвращает локальный datetime если в due есть время, иначе None."""
-    date_str = due.get("date", "")
-    if not date_str or len(date_str) <= 10:
-        return None  # только дата, без времени
-    try:
-        # Todoist v1: время хранится в поле date как "2026-05-28T10:00:00"
-        # может быть без timezone — считаем UTC
-        if "+" not in date_str and date_str.endswith("Z"):
-            date_str = date_str.replace("Z", "+00:00")
-        elif "+" not in date_str and len(date_str) > 10:
-            date_str = date_str + "+00:00"
-        return datetime.fromisoformat(date_str).astimezone(TIMEZONE)
-    except Exception as e:
-        logger.error(f"Due time parse error: {e}, value: {date_str}")
-        return None
-
-
-def get_today_tasks() -> list:
-    """Задачи как в разделе 'Сегодня' Todoist — через filter эндпоинт."""
-    resp = requests.get(
-        f"{TODOIST_API}/tasks/filter",
-        headers={"Authorization": f"Bearer {TODOIST_TOKEN}"},
-        params={"query": "today | overdue"},
-        timeout=10,
-    )
-    if resp.status_code != 200:
-        logger.error(f"Todoist filter error: {resp.status_code} {resp.text}")
-        return []
-    data = resp.json()
-    if isinstance(data, dict):
-        tasks = [t for t in data.get("results", []) if isinstance(t, dict)]
-    else:
-        tasks = [t for t in data if isinstance(t, dict)] if isinstance(data, list) else []
-    # Убираем дубли по id (filter может вернуть задачу дважды: и today, и overdue)
-    seen = set()
-    unique = []
-    for t in tasks:
-        tid = t.get("id")
-        if tid and tid not in seen:
-            seen.add(tid)
-            unique.append(t)
-    logger.info(f"Todoist filter 'today | overdue': {len(tasks)} → {len(unique)} уникальных")
-    def sort_key(t):
-        due = t.get("due") or {}
-        return due.get("date") or "0"
-    return sorted(unique, key=sort_key)
-
-
-def get_tasks_due_in_one_hour() -> list:
-    """Задачи с точным временем дедлайна через ~1 час (±5 минут)."""
-    now = datetime.now(TIMEZONE)
-    target_start = now + timedelta(minutes=55)
-    target_end = now + timedelta(minutes=65)
-    result = []
-    for task in _todoist_get_all_tasks():
-        due = task.get("due")
-        if not due:
-            continue
-        due_local = _parse_due_time(due)
-        if due_local and target_start <= due_local <= target_end:
-            result.append(task)
-    return result
-
-
-def _get_completed_recurring_today() -> list:
-    """Выполненные сегодня ПОВТОРЯЮЩИЕСЯ задачи через Activity Log.
-    Todoist не кладёт их в completed/by_completion_date — они только в журнале событий."""
-    now_local = datetime.now(TIMEZONE)
-    today_local = now_local.strftime("%Y-%m-%d")
-    try:
-        resp = requests.get(
-            "https://api.todoist.com/sync/v9/activity/get",
-            headers={"Authorization": f"Bearer {TODOIST_TOKEN}"},
-            params={"event_type": "completed", "limit": 100},
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            logger.info(f"Activity log: HTTP {resp.status_code} {resp.text[:150]}")
-            return []
-        events = resp.json().get("events", [])
-        result = []
-        seen = set()
-        for ev in events:
-            ev_date = ev.get("event_date", "")
-            if not ev_date:
-                continue
-            try:
-                dt_local = datetime.fromisoformat(ev_date.replace("Z", "+00:00")).astimezone(TIMEZONE)
-            except Exception:
-                continue
-            if dt_local.strftime("%Y-%m-%d") != today_local:
-                continue
-            name = (ev.get("extra_data") or {}).get("content", "")
-            if name and name not in seen:
-                seen.add(name)
-                result.append({"content": name})
-        logger.info(f"Activity log completed recurring today: {len(result)}")
-        return result
-    except Exception as e:
-        logger.error(f"_get_completed_recurring_today error: {e}")
-        return []
-
-
-def get_completed_today() -> list:
-    """Задачи, завершённые сегодня. Обычные (completed API) + повторяющиеся (Activity Log)."""
-    now_local = datetime.now(TIMEZONE)
-    today_local = now_local.strftime("%Y-%m-%d")
-    since_utc = (now_local - timedelta(days=1)).astimezone(pytz.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    until_utc = (now_local + timedelta(days=1)).astimezone(pytz.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    result = []
-    seen_names = set()
-    # 1. Обычные выполненные задачи
-    try:
-        resp = requests.get(
-            f"{TODOIST_API}/tasks/completed/by_completion_date",
-            headers={"Authorization": f"Bearer {TODOIST_TOKEN}"},
-            params={"since": since_utc, "until": until_utc, "limit": 200},
-            timeout=10,
-        )
-        logger.info(f"Completed tasks: HTTP {resp.status_code}, {resp.text[:200]}")
-        if resp.status_code == 200:
-            data = resp.json()
-            items = data.get("items", []) if isinstance(data, dict) else data
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                ca = it.get("completed_at", "")
-                ok = True
-                if ca:
-                    try:
-                        dt_local = datetime.fromisoformat(ca.replace("Z", "+00:00")).astimezone(TIMEZONE)
-                        ok = dt_local.strftime("%Y-%m-%d") == today_local
-                    except Exception:
-                        ok = True
-                if ok:
-                    name = it.get("content", "")
-                    if name and name not in seen_names:
-                        seen_names.add(name)
-                        result.append(it)
-    except Exception as e:
-        logger.error(f"get_completed_today error: {e}")
-
-    # 2. Повторяющиеся выполненные (из Activity Log)
-    for rec in _get_completed_recurring_today():
-        if rec["content"] not in seen_names:
-            seen_names.add(rec["content"])
-            result.append(rec)
-
-    logger.info(f"Completed today TOTAL (local {today_local}): {len(result)}")
-    return result
-
-
-def get_tomorrow_tasks() -> list:
-    """Задачи с дедлайном завтра."""
-    tomorrow = (datetime.now(TIMEZONE) + timedelta(days=1)).strftime("%Y-%m-%d")
-    all_tasks = _todoist_get_all_tasks()
-    result = []
-    for task in all_tasks:
-        due = task.get("due") or {}
-        if _parse_due_date(due) == tomorrow:
-            result.append(task)
-    logger.info(f"Tomorrow ({tomorrow}) tasks: {len(result)} из {len(all_tasks)}")
-    return result
-
-
-def format_tasks(tasks: list, header: str = "Задачи на сегодня") -> str:
-    if not tasks:
-        return "✅ На сегодня задач нет!"
-    today = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
-    text = f"📋 *{header} ({len(tasks)}):*\n\n"
-    for i, task in enumerate(tasks, 1):
-        priority_emoji = {1: "", 2: "🔵", 3: "🟡", 4: "🔴"}.get(task.get("priority", 1), "")
-        due = task.get("due") or {}
-        due_date = _parse_due_date(due)
-        due_local = _parse_due_time(due)
-        due_time = f" `{due_local.strftime('%H:%M')}`" if due_local else ""
-        overdue = " ⚠️" if due_date and due_date < today else ""
-        text += f"{i}.{priority_emoji}{due_time}{overdue} {task.get('content', '—')}\n"
-    return text
-
-
-def _get_projects_map() -> dict:
-    """Карта id проекта -> название. Повтор при сбое, чтобы задачи не падали в 'Прочее'."""
-    for attempt in range(3):
-        try:
-            resp = requests.get(
-                f"{TODOIST_API}/projects",
-                headers={"Authorization": f"Bearer {TODOIST_TOKEN}"},
-                timeout=15,
-            )
-            if resp.status_code != 200:
-                logger.error(f"Todoist projects error (attempt {attempt+1}): {resp.status_code}")
-                continue
-            data = resp.json()
-            projects = data.get("results", []) if isinstance(data, dict) else data
-            result = {}
-            for p in projects:
-                if isinstance(p, dict) and p.get("id"):
-                    result[str(p["id"])] = {
-                        "name": p.get("name", "Без проекта"),
-                        "is_inbox": bool(p.get("is_inbox_project") or p.get("inbox_project")),
-                    }
-            if result:
-                return result
-        except Exception as e:
-            logger.error(f"Projects map error (attempt {attempt+1}): {e}")
-    logger.error("Projects map: не удалось загрузить проекты после 3 попыток")
-    return {}
-
-
-def _task_sort_key(task):
-    """Сортировка: сначала высокий приоритет (p1=4 в API), потом по времени дедлайна."""
-    priority = task.get("priority", 1)  # 4 = самый высокий в Todoist API
-    due = task.get("due") or {}
-    due_date = due.get("date") or "9999-12-31"
-    return (-priority, due_date)
-
-
-def build_tasks_with_motivation(tasks: list, projects_map: dict, header: str) -> str:
-    """Группирует задачи по блокам, сортирует, и Gemini пишет обоснование к КАЖДОМУ блоку."""
-    if not tasks:
-        return f"✅ *{header}*\n\nНа сегодня задач нет — отдыхай с чистой совестью! 🌿"
-
-    # Группируем по проекту
-    blocks = {}
-    projects_failed = not projects_map  # карта пустая = Todoist API не отдал проекты
-    for t in tasks:
-        pid = str(t.get("project_id", ""))
-        pinfo = projects_map.get(pid, {"name": "Прочее", "is_inbox": False})
-        blocks.setdefault(pinfo["name"], []).append(t)
-
-    today = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
-    block_emoji = {
-        "работа": "💼", "личное": "🌱", "здоровье": "💪", "отношения": "❤️",
-        "дом": "🏠", "дни рождения": "🎂", "финансы": "💰", "учёба": "📚",
-    }
-
-    # Просим Gemini обоснование по каждому блоку одним запросом (JSON)
-    motivations = {}
-    if GEMINI_API_KEY:
-        blocks_for_ai = ""
-        for bn, bt in blocks.items():
-            task_list = "; ".join(t.get("content", "") for t in bt)
-            blocks_for_ai += f"\n[{bn}]: {task_list}"
-        prompt = (
-            "Вот задачи человека на сегодня по сферам жизни:\n"
-            f"{blocks_for_ai}\n\n"
-            "Для КАЖДОЙ сферы напиши ОДНО короткое предложение (максимум 15 слов): "
-            "в чём суть-смысл взяться за эти задачи именно сегодня. "
-            "Конкретно по задачам блока, с лёгким нажимом, но без воды и банальностей. "
-            "Не перечисляй задачи заново — схвати суть.\n\n"
-            "Формат ответа — каждая сфера с новой строки, СТРОГО так:\n"
-            "Название сферы | текст мотивации\n"
-            "Например:\n"
-            "Работа | Сегодня заложишь и качество продукта, и стабильность команды.\n"
-            "Личное | Забота о теле и финансах сейчас — это спокойствие завтра."
-        )
-        raw = _ask_claude(prompt, max_tokens=800)
-        if raw:
-            for line in raw.splitlines():
-                line = line.strip()
-                if "|" in line:
-                    name, _, note = line.partition("|")
-                    name, note = name.strip(), note.strip()
-                    if name and note:
-                        motivations[name.lower()] = note
-            if not motivations:
-                logger.error(f"Motivation: не распарсилось | raw: {raw[:200]}")
-
-    text = f"📋 *{header}*\n\n"
-    if projects_failed:
-        text += "_⚠️ Todoist не отдал проекты — задачи без группировки. Попробуй /tasks позже._\n\n"
-    for block_name, block_tasks in blocks.items():
-        emoji = next((v for k, v in block_emoji.items() if k in block_name.lower()), "📌")
-        text += f"{emoji} *{block_name}*\n"
-        for t in sorted(block_tasks, key=_task_sort_key):
-            pr = {1: "", 2: "🔵", 3: "🟡", 4: "🔴"}.get(t.get("priority", 1), "")
-            due = t.get("due") or {}
-            due_local = _parse_due_time(due)
-            due_time = f" `{due_local.strftime('%H:%M')}`" if due_local else ""
-            overdue = " ⚠️" if _parse_due_date(due) and _parse_due_date(due) < today else ""
-            text += f"  •{pr}{due_time}{overdue} {t.get('content', '—')}\n"
-        # обоснование блока — ищем по названию (регистронезависимо, плюс частичное совпадение)
-        bn_low = block_name.lower()
-        note = motivations.get(bn_low) or next(
-            (v for k, v in motivations.items() if k in bn_low or bn_low in k), None
-        )
-        if note:
-            text += f"\n   💫 _{note}_\n"
-        text += "\n"
-    return text.strip()
-
-
-def get_inbox_count() -> int:
-    """Сколько задач висит во Входящих (Inbox)."""
-    projects_map = _get_projects_map()
-    inbox_ids = {pid for pid, info in projects_map.items() if info["is_inbox"]}
-    if not inbox_ids:
-        return 0
-    count = 0
-    for t in _todoist_get_all_tasks():
-        if str(t.get("project_id", "")) in inbox_ids:
-            count += 1
-    return count
-
-
-# =====================
 # ХЕНДЛЕРЫ — РЕФЛЕКСИЯ
 # =====================
 
@@ -2331,7 +2097,7 @@ async def weekly_market_report(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def monthly_market_report(context: ContextTypes.DEFAULT_TYPE):
-    # шлём только 30-го числа (run_monthly на 30 пропустит короткие месяцы — подстрахуемся днём)
+    # запускается в последний день каждого месяца
     async def _send(text, parse_mode=None):
         await context.bot.send_message(chat_id=BYBIT_CHAT_ID, text=text, parse_mode=parse_mode)
     await _send_long(_send, (await asyncio.to_thread(make_market_review, "месяц", 30)))
@@ -2484,347 +2250,159 @@ async def check_visa_reminders(context: ContextTypes.DEFAULT_TYPE):
 
 
 # =====================
-# ХЕНДЛЕРЫ — TODOIST
-# =====================
-
-async def todoist_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != MY_CHAT_ID:
-        return
-    await update.message.reply_text(
-        "Привет! Я твой Todoist-напоминалка 📋\n\n"
-        "Просто напиши задачу — добавлю в Inbox.\n\n"
-        "Напоминаю о задачах с назначенным временем — за час до дедлайна.\n"
-        "Плюс слежу за днями рождения (за 7 дней, за 1 день и в день).\n\n"
-        "/tasks — задачи на сегодня\n"
-        "/inbox — все задачи без даты\n"
-        "/birthdays — ближайшие дни рождения"
-    )
-
-
-async def tasks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != MY_CHAT_ID:
-        return
-    tasks = (await asyncio.to_thread(get_today_tasks))
-    projects_map = (await asyncio.to_thread(_get_projects_map))
-    full = (await asyncio.to_thread(build_tasks_with_motivation, tasks, projects_map, "Задачи на сегодня"))
-    inbox_n = (await asyncio.to_thread(get_inbox_count))
-    if inbox_n > 0:
-        full += f"\n\n📥 Во *Входящих* {inbox_n} задач — не забудь разнести их по проектам."
-    await _send_long(update.message.reply_text, full)
-
-
-async def evening_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Ручной вызов вечернего блока для теста."""
-    if update.effective_chat.id != MY_CHAT_ID:
-        return
-    await update.message.reply_text("🌙 Собираю итоги дня... 🧠")
-    await evening_summary(context)
-
-
-async def inbox_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != MY_CHAT_ID:
-        return
-    all_tasks = (await asyncio.to_thread(_todoist_get_all_tasks))
-    inbox = [t for t in all_tasks if not t.get("due")]
-    if not inbox:
-        await update.message.reply_text("📥 Inbox пуст!")
-        return
-    text = f"📥 *Inbox ({len(inbox)}):*\n\n"
-    for i, task in enumerate(inbox[:20], 1):
-        text += f"{i}. {task.get('content', '—')}\n"
-    await update.message.reply_text(text, parse_mode="Markdown")
-
-
-async def todoist_handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != MY_CHAT_ID:
-        return
-    text = update.message.text.strip()
-    if not text:
-        return
-    resp = await asyncio.to_thread(
-        requests.post,
-        f"{TODOIST_API}/tasks",
-        headers={"Authorization": f"Bearer {TODOIST_TOKEN}"},
-        json={"content": text},
-        timeout=10,
-    )
-    if resp.status_code == 200:
-        await update.message.reply_text(f"✅ Добавлено в Inbox:\n_{text}_", parse_mode="Markdown")
-    else:
-        await update.message.reply_text(f"❌ Ошибка {resp.status_code}: {resp.text[:200]}")
-
-
-async def _send_structured_tasks(context, greeting):
-    """Собирает задачи по блокам, добавляет мотивацию и напоминание про Входящие.
-    В авторассылках показываем только красный (4) и оранжевый/жёлтый (3) приоритет — чтобы не перегружать."""
-    tasks = (await asyncio.to_thread(get_today_tasks))
-    urgent = [t for t in tasks if t.get("priority", 1) in (3, 4)]
-    projects_map = (await asyncio.to_thread(_get_projects_map))
-
-    if not urgent:
-        full = f"✅ *{greeting}*\n\nСрочных задач (🔴🟡) на сегодня нет — можно выдохнуть. Остальное смотри в /tasks."
-    else:
-        full = (await asyncio.to_thread(build_tasks_with_motivation, urgent, projects_map, greeting))
-
-    # Напоминание разнести Входящие
-    inbox_n = (await asyncio.to_thread(get_inbox_count))
-    if inbox_n > 0:
-        full += f"\n\n📥 Во *Входящих* {inbox_n} задач — не забудь разнести их по проектам."
-
-    async def _send(text, parse_mode=None):
-        await context.bot.send_message(chat_id=MY_CHAT_ID, text=text, parse_mode=parse_mode)
-    await _send_long(_send, full)
-
-
-async def morning_tasks(context: ContextTypes.DEFAULT_TYPE):
-    """Утро 09:00 — задачи по блокам с мотивацией."""
-    await _send_structured_tasks(context, "☀️ Доброе утро! Задачи на сегодня")
-
-
-async def afternoon_tasks(context: ContextTypes.DEFAULT_TYPE):
-    """16:00 — что осталось на день, снова по блокам."""
-    await _send_structured_tasks(context, "🕓 Чек-ин дня: что осталось")
-
-
-async def evening_summary(context: ContextTypes.DEFAULT_TYPE):
-    """21:00 — похвала за выполненное сегодня + задачи на завтра."""
-    completed = (await asyncio.to_thread(get_completed_today))
-    tomorrow = (await asyncio.to_thread(get_tomorrow_tasks))
-
-    # Похвала за выполненное (каждый раз разная, через Gemini)
-    if completed:
-        done_list = "\n".join(f"- {t.get('content', '')}" for t in completed)
-        praise = (await asyncio.to_thread(_ask_claude, "Человек сегодня выполнил эти задачи:\n"
-            f"{done_list}\n\n"
-            "Похвали его искренне и по-человечески за сделанное (3-4 предложения). "
-            "Отметь конкретные дела, без шаблонов и пафоса. Тёплый, живой тон, на «ты». "
-            "Без markdown-заголовков.",
-            max_tokens=500,))
-        text = "🌙 *Итоги дня*\n\n"
-        text += f"Сегодня сделано ({len(completed)}):\n"
-        for t in completed:
-            text += f"  ✅ {t.get('content', '')}\n"
-        if praise:
-            text += f"\n💫 _{praise}_\n"
-    else:
-        # Нечего хвалить — поддерживаем
-        text = "🌙 *Итоги дня*\n\n"
-        text += ("Сегодня в Todoist нет отмеченных задач. Бывают такие дни — "
-                 "и это нормально. Отдохни, завтра новый старт. 🌿\n")
-
-    # Что на завтра — только срочное (красный/оранжевый), чтобы не перегружать
-    tomorrow_urgent = [t for t in tomorrow if t.get("priority", 1) in (3, 4)]
-    if tomorrow_urgent:
-        text += f"\n📅 *На завтра, срочное ({len(tomorrow_urgent)}):*\n"
-        for t in sorted(tomorrow_urgent, key=_task_sort_key):
-            pr = {1: "", 2: "🔵", 3: "🟡", 4: "🔴"}.get(t.get("priority", 1), "")
-            due = t.get("due") or {}
-            due_local = _parse_due_time(due)
-            due_time = f" `{due_local.strftime('%H:%M')}`" if due_local else ""
-            text += f"  •{pr}{due_time} {t.get('content', '—')}\n"
-        text += "\n_Готовься спокойно — ты уже знаешь что впереди._"
-    else:
-        text += "\n📅 На завтра срочных (🔴🟡) задач нет — чистый лист."
-
-    async def _send(t, parse_mode=None):
-        await context.bot.send_message(chat_id=MY_CHAT_ID, text=t, parse_mode=parse_mode)
-    await _send_long(_send, text)
-
-
-async def deadline_reminder(context: ContextTypes.DEFAULT_TYPE):
-    """Каждые 30 минут проверяем задачи с дедлайном через ~1 час."""
-    tasks = (await asyncio.to_thread(get_tasks_due_in_one_hour))
-    if not tasks:
-        return
-    for task in tasks:
-        due = task.get("due", {}) or {}
-        due_local = _parse_due_time(due)
-        if not due_local:
-            continue
-        priority_emoji = {1: "", 2: "🔵", 3: "🟡", 4: "🔴"}.get(task.get("priority", 1), "")
-        await context.bot.send_message(
-            chat_id=MY_CHAT_ID,
-            text=(
-                f"⏰ *Напоминание — через 1 час:*\n\n"
-                f"{priority_emoji} {task.get('content', '—')}\n"
-                f"🕐 Дедлайн: `{due_local.strftime('%H:%M')}`"
-            ),
-            parse_mode="Markdown",
-        )
-
-
-# =====================
-# ДНИ РОЖДЕНИЯ
-# =====================
-
-def _get_birthday_project_id() -> str | None:
-    """Находит ID проекта 'Дни рождения' по названию."""
-    try:
-        resp = requests.get(
-            f"{TODOIST_API}/projects",
-            headers={"Authorization": f"Bearer {TODOIST_TOKEN}"},
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            logger.error(f"Todoist projects error: {resp.status_code}")
-            return None
-        data = resp.json()
-        projects = data.get("results", []) if isinstance(data, dict) else data
-        for p in projects:
-            if isinstance(p, dict) and "дни рождения" in p.get("name", "").lower():
-                return p.get("id")
-    except Exception as e:
-        logger.error(f"Birthday project lookup error: {e}")
-    return None
-
-
-def get_birthday_tasks() -> list:
-    """Все задачи из проекта 'Дни рождения'."""
-    project_id = _get_birthday_project_id()
-    if not project_id:
-        return []
-    try:
-        resp = requests.get(
-            f"{TODOIST_API}/tasks",
-            headers={"Authorization": f"Bearer {TODOIST_TOKEN}"},
-            params={"project_id": project_id},
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        tasks = data.get("results", []) if isinstance(data, dict) else data
-        return [t for t in tasks if isinstance(t, dict)]
-    except Exception as e:
-        logger.error(f"Birthday tasks error: {e}")
-        return []
-
-
-async def check_birthday_reminders(context: ContextTypes.DEFAULT_TYPE):
-    """Ежедневно в 09:00 — напоминания за 7, 1 и 0 дней до ДР."""
-    today = datetime.now(TIMEZONE).date()
-    for task in (await asyncio.to_thread(get_birthday_tasks)):
-        due = task.get("due")
-        if not due:
-            continue
-        due_date_str = _parse_due_date(due)
-        if not due_date_str:
-            continue
-        try:
-            bday = datetime.strptime(due_date_str, "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        days_until = (bday - today).days
-        name = task.get("content", "—")
-
-        if days_until == 7:
-            await context.bot.send_message(
-                chat_id=MY_CHAT_ID,
-                text=f"🎂 *Через неделю день рождения!*\n\n{name}\n\n📅 {due_date_str}\n\nЕсть время выбрать подарок 🎁",
-                parse_mode="Markdown",
-            )
-        elif days_until == 1:
-            await context.bot.send_message(
-                chat_id=MY_CHAT_ID,
-                text=f"🎉 *Завтра день рождения!*\n\n{name}\n\nНе забудь поздравить! 🥳",
-                parse_mode="Markdown",
-            )
-        elif days_until == 0:
-            await context.bot.send_message(
-                chat_id=MY_CHAT_ID,
-                text=f"🎈 *Сегодня день рождения!*\n\n{name}\n\nСамое время поздравить! 🎊",
-                parse_mode="Markdown",
-            )
-
-
-async def birthdays_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Показать ближайшие дни рождения."""
-    if update.effective_chat.id != MY_CHAT_ID:
-        return
-    today = datetime.now(TIMEZONE).date()
-    upcoming = []
-    for task in (await asyncio.to_thread(get_birthday_tasks)):
-        due = task.get("due")
-        if not due:
-            continue
-        due_date_str = _parse_due_date(due)
-        if not due_date_str:
-            continue
-        try:
-            bday = datetime.strptime(due_date_str, "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        days_until = (bday - today).days
-        if 0 <= days_until <= 60:
-            upcoming.append((days_until, task.get("content", "—"), due_date_str))
-    if not upcoming:
-        await update.message.reply_text("🎂 В ближайшие 2 месяца дней рождения нет.")
-        return
-    upcoming.sort()
-    text = "🎂 *Ближайшие дни рождения:*\n\n"
-    for days, name, date_str in upcoming:
-        if days == 0:
-            when = "сегодня! 🎉"
-        elif days == 1:
-            when = "завтра"
-        else:
-            when = f"через {days} дн."
-        text += f"• {name} — {when}\n"
-    await update.message.reply_text(text, parse_mode="Markdown")
-
-
-# =====================
 # ХЕНДЛЕРЫ — НАКОПЛЕНИЯ
 # =====================
+
+SAVINGS_HELP = (
+    "Пополнение: `+100 евро`\n"
+    "Списание: `-50 $`\n"
+    "Обмен: `обмен 300 $ в 10050 бат`\n"
+    "Если валюту не напишешь, спрошу кнопками."
+)
+SAVINGS_DB_ERROR = "⚠️ Не получилось прочитать накопления из базы. Попробуй через минуту."
+SAVINGS_SQL_HINT = ("⚠️ В базе ещё нет кошельков. Выполни в Supabase (SQL Editor) команду:\n\n"
+                    "`ALTER TABLE savings ADD COLUMN IF NOT EXISTS thb numeric DEFAULT 0, "
+                    "ADD COLUMN IF NOT EXISTS usd numeric DEFAULT 0, ADD COLUMN IF NOT EXISTS eur numeric DEFAULT 0;`")
+
+
+async def _load_wallets_or_error():
+    """(остатки, None) или (None, текст ошибки)."""
+    try:
+        return await asyncio.to_thread(load_wallets), None
+    except SavingsColumnsMissing:
+        return None, SAVINGS_SQL_HINT
+    except Exception as e:
+        logger.error(f"savings load: {e}")
+        return None, SAVINGS_DB_ERROR
+
+
+async def _run_savings_op(func, *args):
+    """Пополнение, списание или обмен с понятными ошибками вместо падения."""
+    try:
+        return await asyncio.to_thread(func, *args)
+    except SavingsColumnsMissing:
+        return SAVINGS_SQL_HINT
+    except Exception as e:
+        logger.error(f"savings op: {e}")
+        return SAVINGS_DB_ERROR
+
+
+async def _savings_change_text(amount: float, code: str) -> str:
+    result = await _run_savings_op(savings_change, code, amount)
+    if isinstance(result, str):
+        return result
+    old, wallets = result
+    crossed = goals_crossed(old, wallets)
+    if crossed:
+        return "\n\n".join(goal_message(c, wallets) for c in crossed) + "\n\n" + format_progress(wallets)
+    sign = WALLET[code][0]
+    action, emoji = ("Пополнено", "✅") if amount > 0 else ("Списано", "📤")
+    return (f"{emoji} {action} `{fmt_money(abs(amount))} {sign}`\n\n" + format_progress(wallets)
+            + f"\n\n_{random.choice(MOTIVATIONS)}_")
+
+
+def _currency_keyboard(amount: float) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"{sign} {name}", callback_data=f"sav|{amount!r}|{code}")
+        for code, sign, name, _ in SAVINGS_WALLETS
+    ]])
+
 
 async def savings_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    balance = (await asyncio.to_thread(load_savings))
-    text = "💰 *Трекер накоплений*\n\nКоманды:\n/balance — текущий баланс\n\nПополнение: напиши `+100`\nСписание: напиши `-50`\n\n"
-    text += format_progress(balance)
+    wallets, err = await _load_wallets_or_error()
+    text = "💰 *Трекер накоплений*\n\nКоманды:\n/balance: текущие остатки\n\n" + SAVINGS_HELP + "\n\n"
+    text += err or format_progress(wallets)
     await update.message.reply_text(text, parse_mode="Markdown")
 
 
 async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    balance = (await asyncio.to_thread(load_savings))
-    await update.message.reply_text(format_progress(balance), parse_mode="Markdown")
+    wallets, err = await _load_wallets_or_error()
+    await update.message.reply_text(err or format_progress(wallets), parse_mode="Markdown")
+
+
+async def _savings_exchange_message(update: Update, text: str):
+    rest = re.sub(r"^\S+\s*", "", text, count=1)          # убираем слово "обмен"
+    parts = re.split(r"\s+(?:в|на)\s+|\s*(?:→|->|=>)\s*", rest, flags=re.IGNORECASE)
+    parsed = [parse_money(p) for p in parts] if len(parts) == 2 else []
+    if (len(parsed) != 2 or any(a is None or a <= 0 or c is None for a, c in parsed)
+            or parsed[0][1] == parsed[1][1]):
+        await update.message.reply_text(
+            "Не понял обмен. Напиши, сколько отдал и сколько получил:\n`обмен 300 $ в 10050 бат`",
+            parse_mode="Markdown")
+        return
+    (given, from_code), (got, to_code) = parsed
+    result = await _run_savings_op(savings_exchange, from_code, given, to_code, got)
+    if isinstance(result, str):
+        await update.message.reply_text(result, parse_mode="Markdown")
+        return
+    old, wallets = result
+    fs, ts = WALLET[from_code][0], WALLET[to_code][0]
+    msg = (f"🔄 *Обмен*: отдал `{fmt_money(given)} {fs}`, получил `{fmt_money(got)} {ts}`\n"
+           f"Курс: {exchange_rate_text(from_code, given, to_code, got)}\n\n" + format_progress(wallets))
+    crossed = goals_crossed(old, wallets)
+    if crossed:
+        msg = "\n\n".join(goal_message(c, wallets) for c in crossed) + "\n\n" + msg
+    await update.message.reply_text(msg, parse_mode="Markdown")
 
 
 async def savings_handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
     text = update.message.text.strip()
+    if text.lower().startswith(("обмен", "поменял", "меняю")):
+        await _savings_exchange_message(update, text)
+        return
     if not (text.startswith("+") or text.startswith("-")):
-        await update.message.reply_text("Напиши `+100` чтобы пополнить или `-50` чтобы списать.", parse_mode="Markdown")
+        await update.message.reply_text(SAVINGS_HELP, parse_mode="Markdown")
+        return
+    amount, code = parse_money(text[1:])
+    if amount is None or amount <= 0:
+        await update.message.reply_text("❌ Неверный формат.\n\n" + SAVINGS_HELP, parse_mode="Markdown")
+        return
+    if text.startswith("-"):
+        amount = -amount
+    if code is None:
+        await update.message.reply_text(
+            f"В какой валюте `{'+' if amount > 0 else '-'}{fmt_money(abs(amount))}`?",
+            parse_mode="Markdown", reply_markup=_currency_keyboard(amount))
+        return
+    await update.message.reply_text(await _savings_change_text(amount, code), parse_mode="Markdown")
+
+
+async def savings_currency_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Нажата кнопка валюты после "+100" без валюты."""
+    query = update.callback_query
+    await query.answer()
+    if update.effective_chat.id != MY_CHAT_ID:
         return
     try:
-        amount = float(text)
+        _, amount, code = query.data.split("|")
+        amount = float(amount)
+        if code not in WALLET:
+            raise ValueError(code)
     except ValueError:
-        await update.message.reply_text("❌ Неверный формат. Напиши `+100` или `-50`", parse_mode="Markdown")
+        await query.edit_message_text("❌ Кнопка устарела. Напиши сумму ещё раз.")
         return
-    old_balance = (await asyncio.to_thread(load_savings))
-    new_balance = old_balance + amount
-    if new_balance < 0:
-        await update.message.reply_text("❌ Баланс не может быть отрицательным.")
+    # сразу убираем кнопки, чтобы повторное нажатие не записало сумму дважды:
+    # у второго нажатия убрать уже нечего, Telegram вернёт ошибку, и мы ничего не записываем
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except BadRequest:
         return
-    (await asyncio.to_thread(save_savings_balance, new_balance))
-    if old_balance < SAVINGS_GOAL and new_balance >= SAVINGS_GOAL:
-        await update.message.reply_text(f"🎉🏆 *ЦЕЛЬ ДОСТИГНУТА!* 🏆🎉\n\nТы накопил `{new_balance:.2f} USDT`!\n\nЭто невероятно! Дисциплина и терпение работают. Ты заслужил это! 🚀💪", parse_mode="Markdown")
-        return
-    motivation = random.choice(MOTIVATIONS)
-    action = "Пополнено" if amount > 0 else "Списано"
-    emoji = "✅" if amount > 0 else "📤"
-    msg = f"{emoji} {action} `{abs(amount):.2f} USDT`\n\n" + format_progress(new_balance) + f"\n\n_{motivation}_"
-    await update.message.reply_text(msg, parse_mode="Markdown")
+    await query.edit_message_text(await _savings_change_text(amount, code), parse_mode="Markdown")
 
 
 async def weekly_savings_report(context: ContextTypes.DEFAULT_TYPE):
-    balance = (await asyncio.to_thread(load_savings))
+    wallets, err = await _load_wallets_or_error()
+    if err:
+        logger.error("weekly savings report: не удалось прочитать накопления")
+        return
     motivation = random.choice(MOTIVATIONS)
-    text = "📅 *Еженедельный отчёт по накоплениям*\n\n" + format_progress(balance) + f"\n\n_{motivation}_"
+    text = "📅 *Еженедельный отчёт по накоплениям*\n\n" + format_progress(wallets) + f"\n\n_{motivation}_"
     await context.bot.send_message(chat_id=MY_CHAT_ID, text=text, parse_mode="Markdown")
 
 
@@ -3076,8 +2654,8 @@ async def main():
     rates_app.job_queue.run_daily(daily_snapshot_job, time=dtime(hour=8, minute=5, tzinfo=TIMEZONE))
     # Недельный обзор — воскресенье 18:00
     rates_app.job_queue.run_daily(weekly_market_report, time=dtime(hour=18, minute=0, tzinfo=TIMEZONE), days=(0,))
-    # Месячный обзор — 30-го числа 18:00 (run_monthly с day=30)
-    rates_app.job_queue.run_monthly(monthly_market_report, when=dtime(hour=18, minute=0, tzinfo=TIMEZONE), day=30)
+    # Месячный обзор: последний день месяца в 18:00 (day=-1; с day=30 февраль пропускался)
+    rates_app.job_queue.run_monthly(monthly_market_report, when=dtime(hour=18, minute=0, tzinfo=TIMEZONE), day=-1)
     # Полгода (15 июля) и год (31 декабря) — проверяем дату внутри, гоняем ежедневно 18:00
     rates_app.job_queue.run_daily(halfyear_market_report, time=dtime(hour=18, minute=30, tzinfo=TIMEZONE))
     rates_app.job_queue.run_daily(yearly_market_report, time=dtime(hour=18, minute=30, tzinfo=TIMEZONE))
@@ -3104,23 +2682,11 @@ async def main():
     visa_app.add_handler(visa_conv)
     visa_app.job_queue.run_daily(check_visa_reminders, time=dtime(hour=10, minute=0, tzinfo=TIMEZONE))
 
-    # Todoist бот
-    todoist_app = Application.builder().token(TODOIST_BOT_TOKEN).build()
-    todoist_app.add_handler(CommandHandler("start", todoist_start))
-    todoist_app.add_handler(CommandHandler("tasks", tasks_command))
-    todoist_app.add_handler(CommandHandler("evening", evening_command))
-    todoist_app.add_handler(CommandHandler("inbox", inbox_command))
-    todoist_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, todoist_handle_message))
-    # Бот Todoist теперь только напоминалка по времени — списки задач убраны
-    todoist_app.job_queue.run_repeating(deadline_reminder, interval=1800, first=60)  # каждые 30 минут
-    todoist_app.job_queue.run_daily(check_birthday_reminders, time=dtime(hour=9, minute=0, tzinfo=TIMEZONE))
-    todoist_app.add_handler(CommandHandler("birthdays", birthdays_command))
-    todoist_app.job_queue.run_daily(check_birthday_reminders, time=dtime(hour=9, minute=0, tzinfo=TIMEZONE))
-
     # Бот накоплений
     savings_app = Application.builder().token(SAVINGS_BOT_TOKEN).build()
     savings_app.add_handler(CommandHandler("start", savings_start))
     savings_app.add_handler(CommandHandler("balance", balance_command))
+    savings_app.add_handler(CallbackQueryHandler(savings_currency_chosen, pattern=r"^sav\|"))
     savings_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, savings_handle_message))
     savings_app.job_queue.run_daily(weekly_savings_report, time=dtime(hour=20, minute=0, tzinfo=TIMEZONE), days=(0,))
 
@@ -3131,11 +2697,12 @@ async def main():
     books_app.add_handler(CommandHandler("recommend", recommend_command))
     books_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, books_handle_message))
     books_app.job_queue.run_daily(weekly_books_report, time=dtime(hour=9, minute=0, tzinfo=TIMEZONE), days=(1,))
-    books_app.job_queue.run_monthly(monthly_books_question, when=dtime(hour=10, tzinfo=TIMEZONE), day=1)
+    books_app.job_queue.run_monthly(monthly_books_question, when=dtime(hour=10, tzinfo=TIMEZONE), day=1,
+                                     chat_id=MY_CHAT_ID, user_id=MY_CHAT_ID)  # без user_id вопрос падал
 
     return [
         reflection_app, rates_app, cinema_app,
-        visa_app, todoist_app, savings_app, books_app,
+        visa_app, savings_app, books_app,
     ]
 
 
