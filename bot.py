@@ -1,5 +1,7 @@
+import io
 import os
 import json
+import zipfile
 import re
 import logging
 import requests
@@ -51,7 +53,7 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY")
 KP_API_KEY = os.environ.get("KP_API_KEY")
 
 
-Q1, Q_MOOD, Q2, Q_SELF, Q_JOY, Q3, Q4, Q5 = range(8)
+Q1, Q_MOOD, Q2, Q_SELF, Q_JOY, Q3, Q4, Q5, Q_JOY_PLAN = range(9)
 ENTER_DATE, ENTER_EXPIRY = range(2)
 WQ1, WQ2, WQ3, WQ4, WQ5, WQ6, WQ7 = range(10, 17)
 
@@ -63,6 +65,7 @@ QUESTIONS = [
     "🎁 Чем ты сегодня себя порадовал?",
     "📖 Какой урок или вывод можно вынести из сегодняшнего дня?",
     "🗓 Какой у тебя план на завтра? Три главных дела.",
+    "🎁 Чем порадуешь себя завтра?",
 ]
 
 WEEKLY_QUESTIONS = [
@@ -143,7 +146,7 @@ def init_db():
 
 def save_entry(date_str, answers):
     logger.info(f"save_entry вызван для {date_str}, полей: {len([k for k,v in answers.items() if v])}")
-    ok = sb_upsert("journal", {
+    row = {
         "date": date_str,
         "saved_at": datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M"),
         "day_text": answers.get("day", ""),
@@ -153,22 +156,16 @@ def save_entry(date_str, answers):
         "joy": answers.get("joy", ""),
         "lesson": answers.get("lesson", ""),
         "plan": answers.get("plan", ""),
+        "joy_plan": answers.get("joy_plan", ""),
         "plan_review": answers.get("plan_review", ""),
-    }, on_conflict="date")
-    if not ok and answers.get("joy"):
-        # страховка: если колонки joy ещё нет в Supabase, сохраняем запись без неё
-        logger.warning("save_entry: не сохранилось с полем joy, пробую без него (нужен ALTER TABLE journal ADD COLUMN joy)")
-        ok = sb_upsert("journal", {
-            "date": date_str,
-            "saved_at": datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M"),
-            "day_text": answers.get("day", ""),
-            "mood": answers.get("mood", ""),
-            "gratitude": answers.get("gratitude", ""),
-            "self_gratitude": answers.get("self_gratitude", ""),
-            "lesson": answers.get("lesson", ""),
-            "plan": answers.get("plan", ""),
-            "plan_review": answers.get("plan_review", ""),
-        }, on_conflict="date")
+    }
+    ok = sb_upsert("journal", row, on_conflict="date")
+    # страховка: если новых колонок ещё нет в Supabase (не выполнен ALTER TABLE), сохраняем без них
+    for missing in (("joy_plan",), ("joy_plan", "joy")):
+        if ok:
+            break
+        logger.warning(f"save_entry: не сохранилось, пробую без колонок {missing}")
+        ok = sb_upsert("journal", {k: v for k, v in row.items() if k not in missing}, on_conflict="date")
     if ok:
         logger.info(f"save_entry OK для {date_str}")
     else:
@@ -185,6 +182,13 @@ def get_yesterday_plan():
         if plan:
             return row["date"], plan
     return None, None
+
+
+def get_last_evening_entry():
+    """Запись за вчерашний вечер (только вчера, без более старых), или пустой словарь."""
+    yesterday = (datetime.now(TIMEZONE) - timedelta(days=1)).strftime("%Y-%m-%d")
+    rows = sb_get("journal", {"date": f"eq.{yesterday}"})
+    return rows[0] if rows else {}
 
 
 JOY_EMPTY = {"ничем", "нечем", "ничего", "нет", "не знаю", "-", "—", "."}
@@ -1711,6 +1715,136 @@ async def send_movies(bot, chat_id, period_label="недели"):
 
 
 # =====================
+# ДНЕВНИК В OBSIDIAN
+# =====================
+
+OBSIDIAN_ROOT = "Личное развитие/Дневник"
+MONTHS_NOM = ["", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль",
+              "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+MONTHS_GEN = ["", "января", "февраля", "марта", "апреля", "мая", "июня", "июля",
+              "августа", "сентября", "октября", "ноября", "декабря"]
+WEEKDAYS_FULL = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+DAY_SECTIONS = [
+    ("day_text", "🌙 День"), ("mood", "💭 Самочувствие"), ("gratitude", "🙏 Благодарность"),
+    ("self_gratitude", "🏆 Гордость"), ("joy", "🎁 Радость"), ("lesson", "📖 Урок"),
+    ("plan", "🗓 План на завтра"), ("joy_plan", "🎁 Радость на завтра"),
+    ("plan_review", "✅ Как прошёл вчерашний план"),
+]
+WEEK_SECTIONS = [
+    ("summary", "📅 Как прошла неделя"), ("worries", "😟 Что беспокоило"), ("joys", "😊 Чему радовался"),
+    ("gratitude", "🙏 Благодарность"), ("regrets", "😔 О чём жалею"),
+    ("plan_review", "✅ Как прошёл план прошлой недели"), ("plan", "🗓 План на неделю"),
+]
+
+
+def week_key_for(day: datetime) -> str:
+    """Тот же номер недели, что у /week: воскресенье относится к наступающей неделе."""
+    if day.weekday() == 6:
+        day = day + timedelta(days=1)
+    return day.strftime("%Y-W%W")
+
+
+def _obsidian_day_note(row: dict, prev_date: str | None, next_date: str | None) -> str:
+    d = datetime.strptime(row["date"], "%Y-%m-%d")
+    week = week_key_for(d)
+    lines = ["---", f"date: {row['date']}", "type: дневник", f"week: {week}", "tags: [дневник]", "---", "",
+             f"# {d.day} {MONTHS_GEN[d.month]} {d.year}, {WEEKDAYS_FULL[d.weekday()]}", ""]
+    for field, title in DAY_SECTIONS:
+        text = (row.get(field) or "").strip()
+        if text:
+            lines += [f"## {title}", text, ""]
+    nav = ([f"← [[{prev_date}]]"] if prev_date else []) + [f"[[{week}]]"] + ([f"[[{next_date}]] →"] if next_date else [])
+    lines += ["---", " · ".join(nav), ""]
+    return "\n".join(lines)
+
+
+def _obsidian_week_note(key: str, row: dict | None, days: list) -> str:
+    lines = ["---", f"week: {key}", "type: неделя", "tags: [дневник, неделя]", "---", "", f"# Неделя {key}", ""]
+    if row and row.get("saved_at"):
+        lines += [f"Ответы на /week записаны {row['saved_at']}", ""]
+    for field, title in WEEK_SECTIONS:
+        text = ((row or {}).get(field) or "").strip()
+        if text:
+            lines += [f"## {title}", text, ""]
+    if days:
+        lines += ["## 📆 Дни недели"]
+        for day in days:
+            d = datetime.strptime(day, "%Y-%m-%d")
+            lines.append(f"- [[{day}]] {WEEKDAYS_FULL[d.weekday()]}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def build_obsidian_zip(month: str | None = None) -> tuple[bytes, int, int]:
+    """Архив заметок для Obsidian: вся история или один месяц (YYYY-MM). Возвращает (zip, дней, недель)."""
+    rows = [r for r in sb_get("journal", {"order": "date.asc"})
+            if any((r.get(f) or "").strip() for f, _ in DAY_SECTIONS)]
+    weeks = {r["week"]: r for r in sb_get("weekly_journal", {"order": "week.asc"}) if r.get("week")}
+    all_dates = [r["date"] for r in rows]
+    chosen = [r for r in rows if month is None or r["date"].startswith(month)]
+
+    days_by_week = {}
+    for date in all_dates:
+        days_by_week.setdefault(week_key_for(datetime.strptime(date, "%Y-%m-%d")), []).append(date)
+    if month is None:
+        week_keys = set(days_by_week) | set(weeks)
+    else:
+        week_keys = {week_key_for(datetime.strptime(r["date"], "%Y-%m-%d")) for r in chosen}
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for r in chosen:
+            i = all_dates.index(r["date"])
+            prev_d = all_dates[i - 1] if i > 0 else None
+            next_d = all_dates[i + 1] if i + 1 < len(all_dates) else None
+            d = datetime.strptime(r["date"], "%Y-%m-%d")
+            path = f"{OBSIDIAN_ROOT}/{d.year}/{d.strftime('%Y-%m')} {MONTHS_NOM[d.month]}/{r['date']}.md"
+            z.writestr(path, _obsidian_day_note(r, prev_d, next_d))
+        for key in sorted(week_keys):
+            z.writestr(f"{OBSIDIAN_ROOT}/Недели/{key}.md",
+                       _obsidian_week_note(key, weeks.get(key), days_by_week.get(key, [])))
+    return buf.getvalue(), len(chosen), len(week_keys)
+
+
+OBSIDIAN_HOWTO = "Распакуй архив в папку Obsidian Vault и согласись заменить файлы: заметки лягут в Личное развитие/Дневник."
+
+
+async def obsidian_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Весь дневник архивом для Obsidian."""
+    if update.effective_chat.id != MY_CHAT_ID:
+        return
+    await update.message.reply_text("🗂 Собираю дневник для Obsidian…")
+    try:
+        data, n_days, n_weeks = await asyncio.to_thread(build_obsidian_zip)
+    except Exception as e:
+        logger.error(f"obsidian export: {e}")
+        await update.message.reply_text("⚠️ Не получилось собрать архив: нет связи с базой. Попробуй через минуту.")
+        return
+    if not n_days:
+        await update.message.reply_text("В дневнике пока нет записей.")
+        return
+    await update.message.reply_document(
+        document=data, filename=f"Дневник {datetime.now(TIMEZONE).strftime('%Y-%m-%d')}.zip",
+        caption=f"🗂 Весь дневник: {n_days} дней, {n_weeks} недель.\n\n{OBSIDIAN_HOWTO}")
+
+
+async def obsidian_monthly_job(context: ContextTypes.DEFAULT_TYPE):
+    """1-го числа: дневник за прошлый месяц архивом для Obsidian."""
+    last_month = (datetime.now(TIMEZONE).replace(day=1) - timedelta(days=1))
+    try:
+        data, n_days, n_weeks = await asyncio.to_thread(build_obsidian_zip, last_month.strftime("%Y-%m"))
+    except Exception as e:
+        logger.error(f"obsidian monthly: {e}")
+        return
+    if not n_days:
+        return
+    await context.bot.send_document(
+        chat_id=MY_CHAT_ID, document=data,
+        filename=f"Дневник {last_month.strftime('%Y-%m')} {MONTHS_NOM[last_month.month]}.zip",
+        caption=f"🗂 Дневник за {MONTHS_NOM[last_month.month].lower()}: {n_days} дней.\n\n{OBSIDIAN_HOWTO}")
+
+
+# =====================
 # ХЕНДЛЕРЫ — РЕФЛЕКСИЯ
 # =====================
 
@@ -1719,11 +1853,12 @@ async def start_reflection(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "Привет! Я твой бот для рефлексии 🌙\n\n"
-        "/ask — начать рефлексию\n"
-        "/plan — план на сегодня\n"
-        "/history — последние 7 записей\n"
-        "/gratitude — сводка благодарностей\n"
-        "/portrait — портрет месяца 🖼"
+        "/ask: начать рефлексию\n"
+        "/plan: план на сегодня\n"
+        "/history: последние 7 записей\n"
+        "/gratitude: сводка благодарностей\n"
+        "/portrait: портрет месяца 🖼\n"
+        "/obsidian: весь дневник архивом для Obsidian 🗂"
     )
 
 
@@ -1761,8 +1896,19 @@ async def answer_q2(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def answer_self(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["answers"]["self_gratitude"] = update.message.text
     (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
-    await update.message.reply_text(QUESTIONS[4])
+    await update.message.reply_text(await _joy_question())
     return Q_JOY
+
+
+async def _joy_question() -> str:
+    """Вопрос о радости; если вчера планировал радость на сегодня, напоминаем о ней."""
+    try:
+        planned = ((await asyncio.to_thread(get_last_evening_entry)).get("joy_plan") or "").strip()
+    except Exception:
+        planned = ""
+    if planned and not _is_empty_joy(planned):
+        return f"🎁 Вчера ты хотел порадовать себя: {planned}\n\nПолучилось? И чем ещё порадовал себя сегодня?"
+    return QUESTIONS[4]
 
 
 async def answer_joy(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1789,12 +1935,23 @@ async def answer_q3(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def answer_q4(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # date и answers могли потеряться при перезапуске бота: подстрахуемся
+    context.user_data.setdefault("date", datetime.now(TIMEZONE).strftime("%Y-%m-%d"))
+    context.user_data.setdefault("answers", {})
     context.user_data["answers"]["plan"] = update.message.text
-    # date мог потеряться при перезапуске бота — подстрахуемся сегодняшней датой
-    if "date" not in context.user_data:
-        context.user_data["date"] = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
-    if "answers" not in context.user_data:
-        context.user_data["answers"] = {"plan": update.message.text}
+    (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
+    await update.message.reply_text(QUESTIONS[7])
+    return Q_JOY_PLAN
+
+
+async def answer_joy_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.setdefault("date", datetime.now(TIMEZONE).strftime("%Y-%m-%d"))
+    context.user_data.setdefault("answers", {})
+    text = (update.message.text or "").strip()
+    context.user_data["answers"]["joy_plan"] = text
+    if _is_empty_joy(text):
+        await update.message.reply_text(
+            "Ок, тогда выбери по ходу дня. Подойдёт любая мелочь: кофе, прогулка, любимая серия.")
     (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
     date_str, yesterday_plan = (await asyncio.to_thread(get_yesterday_plan))
     if yesterday_plan:
@@ -1810,7 +1967,7 @@ async def answer_q4(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"✅ Всё записано. Хорошего вечера!\n\nЗапись за {date_str} сохранена.")
     else:
         await update.message.reply_text(
-            "⚠️ Не удалось сохранить запись — проблема со связью. "
+            "⚠️ Не удалось сохранить запись: проблема со связью. "
             "Попробуй пройти /ask ещё раз через минуту, чтобы запись не потерялась."
         )
     return ConversationHandler.END
@@ -1862,6 +2019,7 @@ REFLECTION_STEPS = [
     ("joy", "joy", "радость"),
     ("lesson", "lesson", "урок"),
     ("plan", "plan", "план на завтра"),
+    ("joy_plan", "joy_plan", "радость на завтра"),
 ]
 
 
@@ -1885,7 +2043,8 @@ async def resume_reflection(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.update(mode="day", date=date_str, answers=answers)
 
     handlers = {"day": answer_q1, "mood": answer_mood, "gratitude": answer_q2,
-                "self_gratitude": answer_self, "joy": answer_joy, "lesson": answer_q3, "plan": answer_q4}
+                "self_gratitude": answer_self, "joy": answer_joy, "lesson": answer_q3, "plan": answer_q4,
+                "joy_plan": answer_joy_plan}
     for _, key, label in REFLECTION_STEPS:
         if not answers[key].strip():
             await update.message.reply_text(f"↩️ Продолжаю с места, где остановились. Записал это в шаг: {label}.")
@@ -1943,11 +2102,23 @@ async def gratitude_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def morning_reminder(context: ContextTypes.DEFAULT_TYPE):
-    date_str, plan = (await asyncio.to_thread(get_yesterday_plan))
+    """10:00: план и радость на сегодня из вчерашней вечерней записи. Если ничего не записано, молчим."""
+    entry = await asyncio.to_thread(get_last_evening_entry)
+    plan = (entry.get("plan") or "").strip()
+    joy = (entry.get("joy_plan") or "").strip()
+    if _is_empty_joy(joy):
+        joy = ""
+    if not plan and not joy:
+        return
+    text = "☀️ Доброе утро!"
     if plan:
-        await context.bot.send_message(chat_id=MY_CHAT_ID, text=f"☀️ Доброе утро!\n\n*План на сегодня:*\n\n{plan}", parse_mode="Markdown")
-    else:
-        await context.bot.send_message(chat_id=MY_CHAT_ID, text="☀️ Доброе утро! Плана на сегодня нет.")
+        text += f"\n\n🗓 *План на сегодня:*\n{plan}"
+    if joy:
+        text += f"\n\n🎁 *Сегодня порадуешь себя:*\n{joy}"
+    try:
+        await context.bot.send_message(chat_id=MY_CHAT_ID, text=text, parse_mode="Markdown")
+    except Exception:
+        await context.bot.send_message(chat_id=MY_CHAT_ID, text=text.replace("*", ""))
 
 
 async def evening_questions(context: ContextTypes.DEFAULT_TYPE):
@@ -2602,6 +2773,7 @@ async def main():
             Q_JOY: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_joy)],
             Q3: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_q3)],
             Q4: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_q4)],
+            Q_JOY_PLAN: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_joy_plan)],
             Q5: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_plan_review)],
         },
         # повторный /ask посреди опроса начинает заново (через fallbacks: allow_reentry включать нельзя,
@@ -2634,9 +2806,12 @@ async def main():
     reflection_app.add_handler(CommandHandler("gratitude", gratitude_summary))
     reflection_app.add_handler(CommandHandler("plan", plan_command))
     reflection_app.add_handler(CommandHandler("portrait", portrait_command))
+    reflection_app.add_handler(CommandHandler("obsidian", obsidian_command))
+    reflection_app.job_queue.run_daily(morning_reminder, time=dtime(hour=10, minute=0, tzinfo=TIMEZONE))
     reflection_app.job_queue.run_daily(evening_questions, time=dtime(hour=21, minute=0, tzinfo=TIMEZONE))
     reflection_app.job_queue.run_monthly(monthly_gratitude_report, when=dtime(hour=9, tzinfo=TIMEZONE), day=1)
     reflection_app.job_queue.run_monthly(monthly_portrait_report, when=dtime(hour=10, tzinfo=TIMEZONE), day=1)
+    reflection_app.job_queue.run_monthly(obsidian_monthly_job, when=dtime(hour=10, minute=30, tzinfo=TIMEZONE), day=1)
     reflection_app.job_queue.run_daily(weekly_reminder, time=dtime(hour=22, minute=0, tzinfo=TIMEZONE), days=(0,))
     reflection_app.job_queue.run_daily(monday_plan_reminder, time=dtime(hour=8, minute=0, tzinfo=TIMEZONE), days=(1,))
 
