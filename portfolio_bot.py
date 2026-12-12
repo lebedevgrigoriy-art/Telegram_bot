@@ -16,6 +16,7 @@
 """
 import asyncio
 import html
+import json
 import logging
 import os
 import re
@@ -643,6 +644,109 @@ def build_weekly_report() -> list[str]:
 # 2. АЛЕРТЫ
 # =====================
 
+# Надёжные источники новостей: домен -> как подписать в сообщении
+TRUSTED_NEWS = {
+    "e-disclosure.ru": "Раскрытие информации", "disclosure.ru": "Раскрытие информации",
+    "moex.com": "Мосбиржа", "acra-ratings.ru": "АКРА", "raexpert.ru": "Эксперт РА",
+    "ratings.ru": "НКР", "ra-national.ru": "НРА", "interfax.ru": "Интерфакс", "tass.ru": "ТАСС",
+    "rbc.ru": "РБК", "kommersant.ru": "Коммерсантъ", "vedomosti.ru": "Ведомости", "cbonds.ru": "Cbonds",
+}
+NO_NEWS = "📰 Свежих новостей из надёжных источников не нашёл. Похоже, это движение рынка без отдельного повода."
+
+
+def _trusted(domain: str) -> str | None:
+    """Домен -> базовый домен из списка надёжных (www.interfax.ru -> interfax.ru), иначе None."""
+    d = (domain or "").lower().strip().split("/")[0].removeprefix("www.")
+    return next((t for t in TRUSTED_NEWS if d == t or d.endswith("." + t)), None)
+
+
+def news_window_start(now: datetime) -> datetime:
+    """Цену сравниваем со вчерашним закрытием, поэтому причина могла появиться только после него:
+    с 18:00 МСК прошлого торгового дня (в понедельник: с вечера пятницы). now: время по Москве."""
+    day = now.date() - timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return MOSCOW.localize(datetime(day.year, day.month, day.day, 18, 0))
+
+
+def _gemini_news_raw(prompt: str) -> tuple[str, list]:
+    """Ответ Gemini с поиском Google и список реально найденных страниц [(заголовок/домен, ссылка)]."""
+    resp = requests.post(
+        GEMINI_URL, headers={"x-goog-api-key": GEMINI_API_KEY},
+        json={"contents": [{"parts": [{"text": prompt}]}], "tools": [{"google_search": {}}],
+              "generationConfig": {"maxOutputTokens": 4000, "temperature": 0,
+                                   "thinkingConfig": {"thinkingBudget": 1024}}},
+        timeout=90,
+    )
+    cand = (resp.json().get("candidates") or [{}])[0]
+    text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
+    chunks = [(c.get("web", {}).get("title", ""), c.get("web", {}).get("uri", ""))
+              for c in cand.get("groundingMetadata", {}).get("groundingChunks", []) if c.get("web")]
+    return text, chunks
+
+
+def _real_url(uri: str) -> str:
+    """Ссылки из поиска Google ведут через переадресацию: берём адрес самой статьи, если получится."""
+    try:
+        r = requests.get(uri, allow_redirects=False, timeout=10)
+        return r.headers.get("Location") or uri
+    except Exception:
+        return uri
+
+
+def find_move_news(name: str, isin: str, move: float, now: datetime | None = None) -> str:
+    """Одна строка с причиной движения цены и источником. Только свежее и только надёжное, иначе NO_NEWS."""
+    if not GEMINI_API_KEY:
+        return NO_NEWS
+    now = now or datetime.now(MOSCOW)
+    start = news_window_start(now)
+    word = "выросла" if move > 0 else "упала"
+    prompt = (
+        f"Сейчас {now.strftime('%d.%m.%Y %H:%M')} по Москве. Цена бумаги {name} (ISIN {isin}) на Мосбирже "
+        f"сегодня {word} на {abs(move):.1f}% к закрытию прошлых торгов. Найди в интернете новость об этой "
+        f"компании (эмитенте), которая объясняет это движение и опубликована НЕ РАНЬШЕ "
+        f"{start.strftime('%d.%m.%Y %H:%M')} по Москве (после закрытия прошлых торгов). Более старые новости "
+        "не подходят: рынок их уже учёл.\n"
+        "Подходят только источники: " + ", ".join(sorted(TRUSTED_NEWS)) + ". Форумы, Telegram-каналы "
+        "и блоги не подходят.\n"
+        "Ответь строго одним JSON без пояснений:\n"
+        '{"found": true, "summary": "одно предложение до 250 символов: что произошло и почему это двигает цену", '
+        '"domain": "домен источника", "published": "YYYY-MM-DD HH:MM по Москве или YYYY-MM-DD, если время не указано"}\n'
+        'Если подходящей свежей новости из этих источников нет: {"found": false}. Ничего не придумывай. '
+        "Без кавычек-ёлочек и длинных тире."
+    )
+    try:
+        text, chunks = _gemini_news_raw(prompt)
+        m = re.search(r"\{.*\}", text, flags=re.S)
+        data = json.loads(m.group(0)) if m else {}
+    except Exception as e:
+        logger.error(f"news {name}: {e}")
+        return NO_NEWS
+    if not data.get("found"):
+        return NO_NEWS
+    base = _trusted(data.get("domain", ""))
+    # источник должен быть среди страниц, которые поиск реально нашёл, а не придуман
+    page = next((uri for title, uri in chunks if base and _trusted(title) == base), None)
+    published = str(data.get("published", "")).strip()
+    try:
+        when = datetime.strptime(published[:16], "%Y-%m-%d %H:%M") if len(published) >= 16 \
+            else datetime.strptime(published[:10], "%Y-%m-%d")
+        has_time = len(published) >= 16
+    except ValueError:
+        when, has_time = None, False
+    fresh = when is not None and (
+        (has_time and MOSCOW.localize(when) >= start)
+        or (not has_time and when.date() > start.date()))   # без времени: только если вышла позже дня закрытия
+    summary = str(data.get("summary", "")).strip()
+    if not (base and page and fresh and summary):
+        logger.info(f"news {name}: отклонено (источник {data.get('domain')}, найден в поиске: {bool(page)}, "
+                    f"дата {published}, свежая: {fresh})")
+        return NO_NEWS
+    summary = summary.replace(" — ", ": ").replace("—", "-").replace("«", '"').replace("»", '"')[:300]
+    stamp = when.strftime("%d.%m %H:%M") if has_time else when.strftime("%d.%m")
+    return f'📰 {esc(summary)}\n<a href="{esc(_real_url(page))}">{TRUSTED_NEWS[base]}</a>, {stamp}'
+
+
 def check_moves(force: bool = False) -> list[str]:
     """Бумаги, ушедшие больше чем на ALERT_THRESHOLD% от закрытия прошлой сессии."""
     positions, _ = get_positions()
@@ -673,7 +777,8 @@ def check_moves(force: bool = False) -> list[str]:
         alerts.append(
             f"{'🚀' if move > 0 else '⚠️'} <b>{esc(p['name'])}</b> {word} на {pct(abs(move))[1:]} "
             f"к вчерашнему закрытию\n{fmt(cp)} → {fmt(lp)}\n"
-            f"У тебя {p['qty']:g} шт: {rub(delta)} за день"
+            f"У тебя {p['qty']:g} шт: {rub(delta)} за день\n\n"
+            + find_move_news(p["name"], p["isin"] or p["ticker"], move)
         )
     return alerts
 
@@ -1109,6 +1214,9 @@ def smartlab_forum(url: str, limit: int = 20) -> str:
         return ""
 
 
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+
+
 def ask_gemini_grounded(prompt: str) -> str:
     """Gemini 2.5 Flash с поиском Google: свежие новости и отчёты."""
     if not GEMINI_API_KEY:
@@ -1116,8 +1224,8 @@ def ask_gemini_grounded(prompt: str) -> str:
     for attempt in range(2):
         try:
             resp = requests.post(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-                params={"key": GEMINI_API_KEY},
+                GEMINI_URL,
+                headers={"x-goog-api-key": GEMINI_API_KEY},
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
                     "tools": [{"google_search": {}}],
@@ -1336,7 +1444,7 @@ async def check_command(update, context):
         alerts = await asyncio.to_thread(check_moves, True)
         if alerts:
             for a in alerts:
-                await update.message.reply_text(a, parse_mode="HTML")
+                await update.message.reply_text(a, parse_mode="HTML", disable_web_page_preview=True)
         else:
             await update.message.reply_text(f"✅ Резких движений нет: все бумаги в пределах ±{ALERT_THRESHOLD:g}% "
                                             "от вчерашнего закрытия.")
@@ -1388,7 +1496,8 @@ async def alert_job(context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         for a in await asyncio.to_thread(check_moves):
-            await context.bot.send_message(chat_id=MY_CHAT_ID, text=a, parse_mode="HTML")
+            await context.bot.send_message(chat_id=MY_CHAT_ID, text=a, parse_mode="HTML",
+                                           disable_web_page_preview=True)
     except Exception as e:
         logger.error(f"alert_job: {e}")
 
