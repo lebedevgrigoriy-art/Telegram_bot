@@ -1718,7 +1718,8 @@ async def send_movies(bot, chat_id, period_label="недели"):
 # ДНЕВНИК В OBSIDIAN
 # =====================
 
-OBSIDIAN_ROOT = "Личное развитие/Дневник"
+OBSIDIAN_ROOT = "03 Личное развитие/Дневник"   # дни по годам и месяцам
+OBSIDIAN_WEEKS = "09 Недели и месяцы"          # итоги недель
 MONTHS_NOM = ["", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль",
               "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
 MONTHS_GEN = ["", "января", "февраля", "марта", "апреля", "мая", "июня", "июля",
@@ -1801,12 +1802,13 @@ def build_obsidian_zip(month: str | None = None) -> tuple[bytes, int, int]:
             path = f"{OBSIDIAN_ROOT}/{d.year}/{d.strftime('%Y-%m')} {MONTHS_NOM[d.month]}/{r['date']}.md"
             z.writestr(path, _obsidian_day_note(r, prev_d, next_d))
         for key in sorted(week_keys):
-            z.writestr(f"{OBSIDIAN_ROOT}/Недели/{key}.md",
+            z.writestr(f"{OBSIDIAN_WEEKS}/{key}.md",
                        _obsidian_week_note(key, weeks.get(key), days_by_week.get(key, [])))
     return buf.getvalue(), len(chosen), len(week_keys)
 
 
-OBSIDIAN_HOWTO = "Распакуй архив в папку Obsidian Vault и согласись заменить файлы: заметки лягут в Личное развитие/Дневник."
+OBSIDIAN_HOWTO = ("Распакуй архив в папку Obsidian Vault и согласись заменить файлы: "
+                  "дни лягут в 03 Личное развитие/Дневник, итоги недель в 09 Недели и месяцы.")
 
 
 async def obsidian_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
