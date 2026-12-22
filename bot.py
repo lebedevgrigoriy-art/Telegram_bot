@@ -53,7 +53,7 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY")
 KP_API_KEY = os.environ.get("KP_API_KEY")
 
 
-Q1, Q_MOOD, Q2, Q_SELF, Q_JOY, Q3, Q4, Q5, Q_JOY_PLAN = range(9)
+Q1, Q_MOOD, Q2, Q_SELF, Q_JOY, Q3, Q4, Q5 = range(8)
 ENTER_DATE, ENTER_EXPIRY = range(2)
 WQ1, WQ2, WQ3, WQ4, WQ5, WQ6, WQ7 = range(10, 17)
 
@@ -65,7 +65,6 @@ QUESTIONS = [
     "🎁 Чем ты сегодня себя порадовал?",
     "📖 Какой урок или вывод можно вынести из сегодняшнего дня?",
     "🗓 Какой у тебя план на завтра? Три главных дела.",
-    "🎁 Чем порадуешь себя завтра?",
 ]
 
 WEEKLY_QUESTIONS = [
@@ -78,7 +77,7 @@ WEEKLY_QUESTIONS = [
 
 MOTIVATIONS = [
     "Каждый доллар приближает тебя к цели. Так держать! 💪",
-    "Дисциплина сегодня — свобода завтра. Ты молодец! 🔥",
+    "Дисциплина сегодня: свобода завтра. Ты молодец! 🔥",
     "Маленькие шаги ведут к большим результатам. Продолжай! 🚀",
     "Ты уже ближе к цели, чем вчера. Не останавливайся! ⚡",
     "Богатство строится по кирпичику. Ты кладёшь свой! 🏆",
@@ -156,12 +155,11 @@ def save_entry(date_str, answers):
         "joy": answers.get("joy", ""),
         "lesson": answers.get("lesson", ""),
         "plan": answers.get("plan", ""),
-        "joy_plan": answers.get("joy_plan", ""),
         "plan_review": answers.get("plan_review", ""),
     }
     ok = sb_upsert("journal", row, on_conflict="date")
     # страховка: если новых колонок ещё нет в Supabase (не выполнен ALTER TABLE), сохраняем без них
-    for missing in (("joy_plan",), ("joy_plan", "joy")):
+    for missing in (("joy",),):
         if ok:
             break
         logger.warning(f"save_entry: не сохранилось, пробую без колонок {missing}")
@@ -184,13 +182,6 @@ def get_yesterday_plan():
     return None, None
 
 
-def get_last_evening_entry():
-    """Запись за вчерашний вечер (только вчера, без более старых), или пустой словарь."""
-    yesterday = (datetime.now(TIMEZONE) - timedelta(days=1)).strftime("%Y-%m-%d")
-    rows = sb_get("journal", {"date": f"eq.{yesterday}"})
-    return rows[0] if rows else {}
-
-
 JOY_EMPTY = {"ничем", "нечем", "ничего", "нет", "не знаю", "-", "—", "."}
 WEEKDAYS_SHORT = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 
@@ -210,7 +201,7 @@ def make_joy_block(rows, total_days: int, title: str) -> str:
     items = joy_items(rows)
     head = f"🎁 {title}: {len(items)} из {total_days} дней"
     if not items:
-        return head + "\n\nПока ни одной радости не записано. Начни с маленькой, завтра."
+        return head + "\n\nПока ни одной радости не записано."
     lines = []
     for d, text in items:
         dt = datetime.strptime(d, "%Y-%m-%d")
@@ -323,24 +314,24 @@ def make_month_portrait(month_str=None):
         return None
 
     prompt = (
-        "Ты — мудрый, проницательный и поддерживающий психолог-аналитик. "
+        "Ты мудрый, проницательный и поддерживающий психолог-аналитик. "
         "Перед тобой ДВА слоя саморефлексии человека за месяц: "
         "ежедневные записи (что он замечал каждый день) и еженедельные итоги "
         "(как он подводил черту крупными мазками раз в неделю).\n\n"
         f"=== ЕЖЕДНЕВНЫЕ ЗАПИСИ ===\n{journal_text or '(нет)'}\n\n"
         f"=== ЕЖЕНЕДЕЛЬНЫЕ ИТОГИ ===\n{weekly_text or '(нет)'}\n\n"
-        "Напиши «Портрет месяца» — глубокий, тёплый, но честный разбор. "
+        "Напиши Портрет месяца: глубокий, тёплый, но честный разбор. "
         "Учитывай ОБА слоя и обязательно сравнивай их между собой. Структура:\n\n"
-        "🌅 *Каким был этот месяц* — 3-4 предложения: чем запомнился, на что ушла энергия, общее настроение.\n\n"
-        "🏆 *Чем гордиться* — 3-4 конкретных достижения и роста из записей.\n\n"
-        "🔁 *Паттерны* — 2-3 повторяющиеся темы, связи, закономерности (хорошие и тревожные): "
+        "🌅 *Каким был этот месяц*: 3-4 предложения: чем запомнился, на что ушла энергия, общее настроение.\n\n"
+        "🏆 *Чем гордиться*: 3-4 конкретных достижения и роста из записей.\n\n"
+        "🔁 *Паттерны*: 2-3 повторяющиеся темы, связи, закономерности (хорошие и тревожные): "
         "что поднимает настроение, от чего зависит продуктивность, что повторяется в тревогах.\n\n"
-        "🌑 *Теневые паттерны* — самое важное. Сравни ежедневные записи с еженедельными итогами и найди РАСХОЖДЕНИЯ: "
+        "🌑 *Теневые паттерны*: самое важное. Сравни ежедневные записи с еженедельными итогами и найди РАСХОЖДЕНИЯ: "
         "о чём человек умалчивает в моменте, но прорывается в недельных итогах (или наоборот). "
         "Что он, возможно, не осознаёт про себя. Что копится незаметно. Темы, которые он обходит стороной. "
-        "Будь деликатным, но честным — это ценнее всего.\n\n"
-        "🌱 *Над чем подумать* — одно мягкое, но важное наблюдение или вопрос на следующий месяц.\n\n"
-        "Пиши на «ты», живым человеческим языком, без канцелярита. "
+        "Будь деликатным, но честным: это ценнее всего.\n\n"
+        "🌱 *Над чем подумать*: одно мягкое, но важное наблюдение или вопрос на следующий месяц.\n\n"
+        "Пиши на ты, живым человеческим языком, без канцелярита. "
         "Используй *жирный* для подзаголовков как показано. Будь конкретным, ссылайся на записи, а не говори общими словами."
     )
     return _ask_claude(prompt, max_tokens=3000) or None
@@ -424,18 +415,20 @@ def make_weekly_ai_summary(weekly_answers):
         return None
 
     prompt = (
-        "Ты — внимательный и поддерживающий помощник по саморефлексии. "
+        "Ты внимательный и поддерживающий помощник по саморефлексии. "
         "Вот записи человека за прошедшую неделю.\n\n"
         f"Ежедневные записи:{daily_text or ' (нет)'}\n\n"
         f"Недельные итоги:\n{weekly_text}\n\n"
         "Сделай тёплую, но честную сводку недели (без воды, по делу):\n"
-        "1. Чем человек может гордиться за неделю — 2-3 конкретных пункта из его записей.\n"
+        "1. Чем человек может гордиться за неделю: 2-3 конкретных пункта из его записей.\n"
         "2. Какие повторяющиеся темы, настроения или паттерны заметны (и хорошие, и тревожные).\n"
         "3. Радости: что он себе подарил на этой неделе, что давало энергию и что стоит повторять чаще.\n"
         "4. Одно мягкое наблюдение или вопрос для размышления на следующую неделю.\n\n"
-        "Пиши на «ты», живым языком, 6-10 предложений. Без markdown-заголовков."
+        "Обращайся к нему на ты, в мужском роде. Без приветствия и ни слова о себе "
+        "(никаких уверена, рада, мне кажется). Сразу по делу, живым языком, 6-10 предложений. "
+        "Без markdown-заголовков."
     )
-    summary = _ask_claude(prompt, max_tokens=1500)
+    summary = _ask_claude(prompt, max_tokens=3000)
     return summary or None
 
 def get_last_week_plan():
@@ -628,11 +621,58 @@ def _gemini_headers() -> dict:
     return {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
 
 
-def _ask_claude(prompt: str, max_tokens: int = 2000) -> str:
-    """Запрос к Gemini (имя оставлено прежним для совместимости). Повтор при пустом ответе."""
+# Чем может закончиться законченная мысль. Если текст оборван на букве, запятой или двоеточии,
+# значит Gemini не дописал ответ
+_UNFINISHED_TAIL = set(",:;-—–(«")
+
+
+def _looks_finished(text: str) -> bool:
+    t = (text or "").rstrip()
+    if not t:
+        return False
+    last = t[-1]
+    return not (last.isalnum() or last in _UNFINISHED_TAIL)
+
+
+def _trim_to_sentence(text: str) -> str:
+    """Обрезает текст до последнего законченного предложения (или строки, которая кончается точкой/смайлом)."""
+    t = (text or "").rstrip()
+    best = -1
+    for i, ch in enumerate(t):
+        nxt = t[i + 1] if i + 1 < len(t) else " "
+        if ch in ".!?…" and (nxt.isspace() or nxt in '")»*_'):
+            best = i
+        elif ch == "\n" and i > 0 and _looks_finished(t[:i]):
+            best = i - 1
+    if best < 0:
+        return ""
+    out = t[:best + 1]
+    while len(out) < len(t) and t[len(out)] in '")»*_':   # закрывающие кавычки и разметка
+        out += t[len(out)]
+    return out.rstrip()
+
+
+def _clean_ai_text(text: str) -> str:
+    """Без приветствия в начале, без длинных тире и кавычек-ёлочек."""
+    t = (text or "").strip()
+    t = re.sub(r"^(Привет|Здравствуй|Добрый (день|вечер))[^.!?\n]{0,40}[!.]\s*", "", t)
+    t = t.replace(" — ", ", ").replace(" – ", ", ").replace("—", "-").replace("–", "-")
+    t = t.replace("«", '"').replace("»", '"')
+    return t[:1].upper() + t[1:] if t else t
+
+
+def _ask_claude(prompt: str, max_tokens: int = 2000, prose: bool = True) -> str:
+    """Запрос к Gemini (имя оставлено прежним для совместимости).
+    Бот сам проверяет, что ответ дописан до конца: если оборван, спрашивает ещё раз с запасом.
+    Обрывок никогда не отправляется: в крайнем случае текст обрезается до последнего законченного предложения.
+    prose=False: ответ в виде списка или JSON, проверяем только сигнал Gemini о конце ответа."""
     if not GEMINI_API_KEY:
         return ""
-    for attempt in range(2):
+    if prose:
+        prompt += "\n\nНе используй длинные тире и кавычки-ёлочки. Не начинай с приветствия."
+    limit = max_tokens
+    longest = ""
+    for attempt in range(3):
         try:
             resp = requests.post(
                 GEMINI_URL,
@@ -640,31 +680,49 @@ def _ask_claude(prompt: str, max_tokens: int = 2000) -> str:
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
                     "generationConfig": {
-                        "maxOutputTokens": max_tokens,
+                        "maxOutputTokens": limit,
                         "temperature": 0.7,
                         "thinkingConfig": {"thinkingBudget": 0},
                     },
                 },
-                timeout=30,
+                timeout=40,
             )
             data = resp.json()
-            candidates = data.get("candidates", [])
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts", [])
-                if parts:
-                    text = parts[0].get("text", "")
-                    if text:
-                        return text
-            logger.error(f"Gemini empty (attempt {attempt + 1}): {str(data)[:300]}")
+            cand = (data.get("candidates") or [{}])[0]
+            # ответ может прийти несколькими кусками: склеиваем все, кроме размышлений модели
+            parts = cand.get("content", {}).get("parts", [])
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            reason = cand.get("finishReason", "")
+            if text and reason == "STOP" and (not prose or _looks_finished(text)):
+                return _clean_ai_text(text) if prose else text
+            logger.warning(f"Gemini: ответ не дописан (попытка {attempt + 1}, finishReason={reason or '-'}, "
+                           f"символов {len(text)}): {text[-80:]!r}" if text else
+                           f"Gemini empty (attempt {attempt + 1}): {str(data)[:300]}")
+            if len(text) > len(longest):
+                longest = text
+            if reason == "MAX_TOKENS":
+                limit *= 2     # не хватило места: даём вдвое больше
         except Exception as e:
             logger.error(f"Gemini error (attempt {attempt + 1}): {e}")
-    return ""
+    if not longest:
+        return ""
+    if not prose:
+        # список или JSON: отбрасываем последнюю, возможно оборванную строку
+        return longest.rsplit("\n", 1)[0] if "\n" in longest else ""
+    trimmed = _trim_to_sentence(longest)
+    # если от ответа осталось меньше половины, это уже не ответ, а огрызок: лучше промолчать
+    if len(trimmed) < len(longest) * 0.5:
+        logger.error("Gemini: ответ так и не дописан, отправлять нечего")
+        return ""
+    logger.warning("Gemini: ответ обрезан до последнего законченного предложения")
+    return _clean_ai_text(trimmed)
 
 
 def _ask_gemini_grounded(prompt: str, max_tokens: int = 12000) -> str:
     """Gemini с поиском Google: видит свежие данные из интернета (то, чего нет в его памяти)."""
     if not GEMINI_API_KEY:
         return ""
+    limit = max_tokens
     for attempt in range(2):
         try:
             resp = requests.post(
@@ -675,7 +733,7 @@ def _ask_gemini_grounded(prompt: str, max_tokens: int = 12000) -> str:
                     "tools": [{"google_search": {}}],
                     # размышления Gemini тратят тот же лимит, что и ответ: ограничиваем их,
                     # иначе список книг обрезается на середине
-                    "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.3,
+                    "generationConfig": {"maxOutputTokens": limit, "temperature": 0.3,
                                          "thinkingConfig": {"thinkingBudget": 2048}},
                 },
                 timeout=90,
@@ -684,9 +742,11 @@ def _ask_gemini_grounded(prompt: str, max_tokens: int = 12000) -> str:
             candidates = data.get("candidates", [])
             if candidates:
                 parts = candidates[0].get("content", {}).get("parts", [])
-                text = "".join(p.get("text", "") for p in parts)
-                if candidates[0].get("finishReason") == "MAX_TOKENS":
-                    logger.warning("Gemini grounded: ответ обрезан по лимиту токенов")
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                if candidates[0].get("finishReason") == "MAX_TOKENS" and attempt == 0:
+                    logger.warning("Gemini grounded: ответ обрезан по лимиту, спрашиваю ещё раз с запасом")
+                    limit *= 2
+                    continue
                 if text.strip():
                     return text
             logger.error(f"Gemini grounded empty (attempt {attempt + 1}): {str(data)[:300]}")
@@ -729,7 +789,7 @@ def _fetch_google_books(query, max_results=10, order="newest", lang="ru"):
                          .replace("zoom=5", "zoom=2"))
             books.append({
                 "title": title,
-                "author": ", ".join(info.get("authors", [])) or "—",
+                "author": ", ".join(info.get("authors", [])) or "-",
                 "year": year,
                 "published": info.get("publishedDate", "") or "",
                 "publisher": info.get("publisher", ""),
@@ -759,7 +819,7 @@ def _enrich_with_gemini(books):
         "Ответь СТРОГО JSON-массивом по числу книг, в том же порядке:\n"
         '[{"description":"...","why_read":"..."}]'
     )
-    raw = _ask_claude(prompt, max_tokens=4000)
+    raw = _ask_claude(prompt, max_tokens=4000, prose=False)
     if not raw:
         return books
     try:
@@ -846,7 +906,7 @@ def _parse_books_json(raw: str) -> list:
         books.append({
             "section": section,
             "title": title,
-            "author": str(it.get("author") or "").strip() or "—",
+            "author": str(it.get("author") or "").strip() or "-",
             "publisher": str(it.get("publisher") or "").strip(),
             "year": str(it.get("date") or "").strip(),
             "description": str(it.get("about") or "").strip(),
@@ -874,7 +934,7 @@ def _parse_book_lines(raw: str) -> list:
         books.append({
             "section": section,
             "title": title.strip("«»\""),
-            "author": author or "—",
+            "author": author or "-",
             "publisher": publisher,
             "year": date,
             "description": about,
@@ -965,7 +1025,7 @@ def _attach_cover(book: dict) -> dict:
         book["link"] = ""  # ссылка не открылась: в карточку её не ставим
 
     want = _norm_title(book["title"])[:20]
-    author = book.get("author", "") if book.get("author") != "—" else ""
+    author = book.get("author", "") if book.get("author") not in ("—", "-") else ""
     for query in (f'{book["title"]} {author}'.strip(), book["title"]):
         for f in _fetch_google_books(query, max_results=5, order="relevance", lang=None):
             if want and want in _norm_title(f["title"]):
@@ -1024,7 +1084,7 @@ def _gemini_suggest_books(theme_prompt: str, count: int, exclude: set = None) ->
         "Название | Автор\n"
         "Без нумерации и лишнего текста."
     )
-    raw = _ask_claude(prompt, max_tokens=1200)
+    raw = _ask_claude(prompt, max_tokens=1200, prose=False)
     if not raw:
         return []
     books = []
@@ -1099,7 +1159,7 @@ def format_book(book: dict, num: int) -> str:
                  "self": "⚡", "biograph": "👤", "money": "💰", "finance": "📈"}
     icon = next((v for k, v in emoji_map.items() if k in cat), "📚")
 
-    lines = [f"{icon} *{num}. {book.get('title', '—')}*", f"✍️ {book.get('author', '—')}"]
+    lines = [f"{icon} *{num}. {book.get('title', '-')}*", f"✍️ {book.get('author', '-')}"]
     meta = []
     if book.get("year"):
         meta.append(book["year"])
@@ -1151,7 +1211,7 @@ async def send_weekly_books(bot, chat_id):
         return
     now = datetime.now(TIMEZONE).strftime("%d.%m.%Y")
     await bot.send_message(chat_id=chat_id,
-        text=f"📚 *Свежие книжные новинки — {now}*\nВышли за последний месяц",
+        text=f"📚 *Свежие книжные новинки: {now}*\nВышли за последний месяц",
         parse_mode="Markdown")
     num = 0
     for section, title in (("RU", "🇷🇺 *Вышло на русском*"), ("WORLD", "🌍 *Вышло в мире*")):
@@ -1533,7 +1593,7 @@ def make_market_review(period_label, days_back):
     if GEMINI_API_KEY:
         if has_dynamics:
             prompt = (
-                "Ты — остроумный финансовый обозреватель в духе телеграм-каналов про рынки. "
+                "Ты остроумный финансовый обозреватель в духе телеграм-каналов про рынки. "
                 f"Вот РЕАЛЬНЫЕ данные с изменением за {period_label}:\n\n"
                 + "\n".join(changes) +
                 f"\n\nНапиши живой ироничный комментарий (5-7 предложений) про движения за {period_label}. "
@@ -1545,21 +1605,21 @@ def make_market_review(period_label, days_back):
             )
         else:
             prompt = (
-                "Ты — остроумный финансовый обозреватель. Текущие данные рынков:\n\n"
+                "Ты остроумный финансовый обозреватель. Текущие данные рынков:\n\n"
                 + "\n".join(changes) +
                 f"\n\nНапиши живой комментарий (4-5 предложений): что дорого, что дёшево, на что смотреть. "
-                f"Данных за {period_label} назад пока нет — динамика появится позже. "
+                f"Данных за {period_label} назад пока нет, динамика появится позже. "
                 "Опирайся ТОЛЬКО на эти цифры, не выдумывай новости. Без markdown-заголовков."
             )
         comment = _ask_claude(prompt, max_tokens=900)
         if comment:
             comment = (comment.replace(" — ", ": ").replace("—", "-")
                        .replace("«", '"').replace("»", '"'))
-            footer = "" if has_dynamics else f"\n\n_📸 Нет данных за {period_label} назад — динамика появится когда накопится история._"
+            footer = "" if has_dynamics else f"\n\n_📸 Нет данных за {period_label} назад: динамика появится, когда накопится история._"
             return f"{table}\n\n💬 {comment}{footer}"
 
     if not has_dynamics:
-        table += f"\n\n_📸 Нет данных за {period_label} назад — динамика появится когда накопится история._"
+        table += f"\n\n_📸 Нет данных за {period_label} назад: динамика появится, когда накопится история._"
     return table
 
 
@@ -1585,15 +1645,15 @@ def get_movie_details(tmdb_id):
         detail = requests.get(f"{TMDB_BASE}/movie/{tmdb_id}", params={"api_key": TMDB_API_KEY, "language": "ru-RU"}, timeout=10).json()
         credits = requests.get(f"{TMDB_BASE}/movie/{tmdb_id}/credits", params={"api_key": TMDB_API_KEY, "language": "ru-RU"}, timeout=10).json()
         cast = credits.get("cast", [])[:3]
-        actors = ", ".join(a["name"] for a in cast) if cast else "—"
-        genres = ", ".join(g["name"] for g in detail.get("genres", [])[:3]) or "—"
+        actors = ", ".join(a["name"] for a in cast) if cast else "-"
+        genres = ", ".join(g["name"] for g in detail.get("genres", [])[:3]) or "-"
         overview = detail.get("overview", "")
         if len(overview) > 150:
             overview = overview[:150] + "..."
         return {"genres": genres, "actors": actors, "overview": overview, "imdb_id": detail.get("imdb_id", "")}
     except Exception as e:
         logger.error(f"TMDB details error: {e}")
-        return {"genres": "—", "actors": "—", "overview": "—", "imdb_id": ""}
+        return {"genres": "-", "actors": "-", "overview": "-", "imdb_id": ""}
 
 
 def get_omdb_ratings(imdb_id, title):
@@ -1633,7 +1693,7 @@ def get_kp_rating(title, year=None):
 
 
 def format_movie_caption(movie, details, omdb, kp_rating):
-    title = movie.get("title", "—")
+    title = movie.get("title", "-")
     original = movie.get("original_title", "")
     year = movie.get("release_date", "")[:4] if movie.get("release_date") else ""
     tmdb_rating = movie.get("vote_average", 0)
@@ -1898,19 +1958,8 @@ async def answer_q2(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def answer_self(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["answers"]["self_gratitude"] = update.message.text
     (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
-    await update.message.reply_text(await _joy_question())
+    await update.message.reply_text(QUESTIONS[4])
     return Q_JOY
-
-
-async def _joy_question() -> str:
-    """Вопрос о радости; если вчера планировал радость на сегодня, напоминаем о ней."""
-    try:
-        planned = ((await asyncio.to_thread(get_last_evening_entry)).get("joy_plan") or "").strip()
-    except Exception:
-        planned = ""
-    if planned and not _is_empty_joy(planned):
-        return f"🎁 Вчера ты хотел порадовать себя: {planned}\n\nПолучилось? И чем ещё порадовал себя сегодня?"
-    return QUESTIONS[4]
 
 
 async def answer_joy(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1918,12 +1967,6 @@ async def answer_joy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ответ сохраняем как есть, даже "ничем": так шаг считается пройденным,
     # а в сводки такие ответы не попадают (их отсекает _is_empty_joy)
     context.user_data["answers"]["joy"] = text
-    if _is_empty_joy(text):
-        # не блокируем: просто мягкая подсказка, и переходим к уроку
-        await update.message.reply_text(
-            "Ничего страшного. Завтра попробуй заранее выбрать одну маленькую радость: "
-            "кофе в любимом месте, прогулка, 15 минут на игру."
-        )
     (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
     await update.message.reply_text(QUESTIONS[5])
     return Q3
@@ -1941,19 +1984,6 @@ async def answer_q4(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.setdefault("date", datetime.now(TIMEZONE).strftime("%Y-%m-%d"))
     context.user_data.setdefault("answers", {})
     context.user_data["answers"]["plan"] = update.message.text
-    (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
-    await update.message.reply_text(QUESTIONS[7])
-    return Q_JOY_PLAN
-
-
-async def answer_joy_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.setdefault("date", datetime.now(TIMEZONE).strftime("%Y-%m-%d"))
-    context.user_data.setdefault("answers", {})
-    text = (update.message.text or "").strip()
-    context.user_data["answers"]["joy_plan"] = text
-    if _is_empty_joy(text):
-        await update.message.reply_text(
-            "Ок, тогда выбери по ходу дня. Подойдёт любая мелочь: кофе, прогулка, любимая серия.")
     (await asyncio.to_thread(save_entry, context.user_data["date"], context.user_data["answers"]))
     date_str, yesterday_plan = (await asyncio.to_thread(get_yesterday_plan))
     if yesterday_plan:
@@ -1990,9 +2020,9 @@ async def answer_plan_review(update: Update, context: ContextTypes.DEFAULT_TYPE)
             "Вот что он сейчас написал о выполнении:\n"
             f"{review_text}\n\n"
             "Отреагируй по-человечески (2-3 предложения) на основе того, что он реально сделал. "
-            "Если выполнил — искренне порадуйся за конкретные дела. "
-            "Если не всё или ничего — поддержи без осуждения, помоги увидеть, что мешало, мягко настрой на завтра. "
-            "Тёплый живой тон, на «ты», без шаблонов и нравоучений. Без markdown-заголовков.",
+            "Если выполнил, искренне порадуйся за конкретные дела. "
+            "Если не всё или ничего, поддержи без осуждения, помоги увидеть, что мешало, мягко настрой на завтра. "
+            "Тёплый живой тон, на ты, без шаблонов и нравоучений. Без markdown-заголовков.",
             max_tokens=400,))
 
     if reaction:
@@ -2001,7 +2031,7 @@ async def answer_plan_review(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text(f"✅ Всё записано. Хорошего вечера!\n\nЗапись за {date_str} сохранена.")
     else:
         await update.message.reply_text(
-            "⚠️ Не удалось сохранить запись — проблема со связью. "
+            "⚠️ Не удалось сохранить запись: проблема со связью. "
             "Попробуй пройти /ask ещё раз через минуту, чтобы запись не потерялась."
         )
     return ConversationHandler.END
@@ -2021,7 +2051,6 @@ REFLECTION_STEPS = [
     ("joy", "joy", "радость"),
     ("lesson", "lesson", "урок"),
     ("plan", "plan", "план на завтра"),
-    ("joy_plan", "joy_plan", "радость на завтра"),
 ]
 
 
@@ -2045,8 +2074,7 @@ async def resume_reflection(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.update(mode="day", date=date_str, answers=answers)
 
     handlers = {"day": answer_q1, "mood": answer_mood, "gratitude": answer_q2,
-                "self_gratitude": answer_self, "joy": answer_joy, "lesson": answer_q3, "plan": answer_q4,
-                "joy_plan": answer_joy_plan}
+                "self_gratitude": answer_self, "joy": answer_joy, "lesson": answer_q3, "plan": answer_q4}
     for _, key, label in REFLECTION_STEPS:
         if not answers[key].strip():
             await update.message.reply_text(f"↩️ Продолжаю с места, где остановились. Записал это в шаг: {label}.")
@@ -2075,12 +2103,12 @@ async def history(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text += f"*{row['date']}*\n"
         if row.get("plan_review"):
             text += f"✅ {row['plan_review']}\n"
-        text += f"🌙 {row.get('day_text') or '—'}\n"
-        text += f"💭 {row.get('mood') or '—'}\n"
-        text += f"🙏 {row.get('gratitude') or '—'}\n"
-        text += f"🏆 {row.get('self_gratitude') or '—'}\n"
-        text += f"📖 {row.get('lesson') or '—'}\n"
-        text += f"🗓 {row.get('plan') or '—'}\n"
+        text += f"🌙 {row.get('day_text') or '-'}\n"
+        text += f"💭 {row.get('mood') or '-'}\n"
+        text += f"🙏 {row.get('gratitude') or '-'}\n"
+        text += f"🏆 {row.get('self_gratitude') or '-'}\n"
+        text += f"📖 {row.get('lesson') or '-'}\n"
+        text += f"🗓 {row.get('plan') or '-'}\n"
         text += "─────────────\n"
     await _send_long(update.message.reply_text, text)
 
@@ -2092,7 +2120,7 @@ async def plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if plan:
         await update.message.reply_text(f"📋 *План на сегодня:*\n\n{plan}", parse_mode="Markdown")
     else:
-        await update.message.reply_text("Плана нет — вчера не было записи.")
+        await update.message.reply_text("Плана нет: вчера не было записи.")
 
 
 async def gratitude_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2101,26 +2129,6 @@ async def gratitude_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     entries = (await asyncio.to_thread(get_monthly_gratitude))
     _, month_name = _gratitude_target_month()
     await update.message.reply_text((await asyncio.to_thread(make_gratitude_summary, entries, month_name)), parse_mode="Markdown")
-
-
-async def morning_reminder(context: ContextTypes.DEFAULT_TYPE):
-    """10:00: план и радость на сегодня из вчерашней вечерней записи. Если ничего не записано, молчим."""
-    entry = await asyncio.to_thread(get_last_evening_entry)
-    plan = (entry.get("plan") or "").strip()
-    joy = (entry.get("joy_plan") or "").strip()
-    if _is_empty_joy(joy):
-        joy = ""
-    if not plan and not joy:
-        return
-    text = "☀️ Доброе утро!"
-    if plan:
-        text += f"\n\n🗓 *План на сегодня:*\n{plan}"
-    if joy:
-        text += f"\n\n🎁 *Сегодня порадуешь себя:*\n{joy}"
-    try:
-        await context.bot.send_message(chat_id=MY_CHAT_ID, text=text, parse_mode="Markdown")
-    except Exception:
-        await context.bot.send_message(chat_id=MY_CHAT_ID, text=text.replace("*", ""))
 
 
 async def evening_questions(context: ContextTypes.DEFAULT_TYPE):
@@ -2160,9 +2168,9 @@ async def portrait_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     portrait = (await asyncio.to_thread(make_month_portrait))
     if portrait:
         month_name = datetime.now(TIMEZONE).strftime("%B %Y")
-        await _send_long(update.message.reply_text, f"🖼 *Портрет месяца — {month_name}*\n\n{portrait}")
+        await _send_long(update.message.reply_text, f"🖼 *Портрет месяца: {month_name}*\n\n{portrait}")
     else:
-        await update.message.reply_text("За этот месяц пока мало записей для портрета. Веди дневник — и в конце месяца получишь разбор.")
+        await update.message.reply_text("За этот месяц пока мало записей для портрета. Веди дневник, и в конце месяца получишь разбор.")
 
 
 async def monthly_portrait_report(context: ContextTypes.DEFAULT_TYPE):
@@ -2173,7 +2181,7 @@ async def monthly_portrait_report(context: ContextTypes.DEFAULT_TYPE):
         month_name = (datetime.now(TIMEZONE).replace(day=1) - timedelta(days=1)).strftime("%B %Y")
         async def _send(text, parse_mode=None):
             await context.bot.send_message(chat_id=MY_CHAT_ID, text=text, parse_mode=parse_mode)
-        await _send_long(_send, f"🖼 *Портрет месяца — {month_name}*\n\n{portrait}")
+        await _send_long(_send, f"🖼 *Портрет месяца: {month_name}*\n\n{portrait}")
 
     # отдельное сообщение про радости месяца: список и тёплый комментарий
     month_rows = (await asyncio.to_thread(get_month_entries, last_month))
@@ -2207,7 +2215,7 @@ async def rates_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("📊 Собираю курсы...")
         rates = (await asyncio.to_thread(get_rates))
         if not rates:
-            await update.message.reply_text("❌ Не удалось получить курсы — источники данных недоступны. Попробуй позже.")
+            await update.message.reply_text("❌ Не удалось получить курсы: источники данных недоступны. Попробуй позже.")
             return
         prev = (await asyncio.to_thread(_get_yesterday_snapshot))
         key_rate = await asyncio.to_thread(get_key_rate)
@@ -2299,7 +2307,7 @@ async def yearly_market_report(context: ContextTypes.DEFAULT_TYPE):
 async def cinema_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    await update.message.reply_text("Привет! Я слежу за новинками кино 🎬\n\n/movies — получить подборку прямо сейчас")
+    await update.message.reply_text("Привет! Я слежу за новинками кино 🎬\n\n/movies: получить подборку прямо сейчас")
 
 
 async def movies_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2328,7 +2336,7 @@ async def visa_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
     visa = (await asyncio.to_thread(load_visa))
-    text = "🇹🇭 *Визовый будильник*\n\n/set — задать визу\n/vstatus — статус визы\n"
+    text = "🇹🇭 *Визовый будильник*\n\n/set: задать визу\n/vstatus: статус визы\n"
     if visa:
         left = days_left(visa["expiry_date"])
         text += f"\n📅 Виза истекает: *{visa['expiry_date']}*\nОсталось: *{left} дн.*"
@@ -2388,7 +2396,7 @@ async def vstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif left == 0:
         emoji, status_text = "🚨", "истекает СЕГОДНЯ!"
     elif left <= 3:
-        emoji, status_text = "🔴", f"осталось *{left} дн.* — срочно!"
+        emoji, status_text = "🔴", f"осталось *{left} дн.*, срочно!"
     elif left <= 7:
         emoji, status_text = "🟠", f"осталось *{left} дн.*"
     elif left <= 14:
@@ -2586,7 +2594,7 @@ async def weekly_savings_report(context: ContextTypes.DEFAULT_TYPE):
 async def books_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    await update.message.reply_text("📚 *Книжный бот*\n\nКаждый понедельник в 09:00 — свежие новинки за месяц: 4 на русском и 4 мировые.\n1-го числа — спрошу тему месяца.\n\n/books — подборка прямо сейчас\n/recommend [тема] — лучшие книги по теме", parse_mode="Markdown")
+    await update.message.reply_text("📚 *Книжный бот*\n\nКаждый понедельник в 09:00: свежие новинки за месяц, 4 на русском и 4 мировые.\n1-го числа спрошу тему месяца.\n\n/books: подборка прямо сейчас\n/recommend [тема]: лучшие книги по теме", parse_mode="Markdown")
 
 
 async def books_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2718,7 +2726,9 @@ async def weekly_q7(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(make_joy_block((await asyncio.to_thread(get_week_journal)), 7, "Радости недели"))
     summary = (await asyncio.to_thread(make_weekly_ai_summary, answers))
     if summary:
-        await _send_long(update.message.reply_text, f"📊 *Твоя неделя — взгляд со стороны*\n\n{summary}")
+        await _send_long(update.message.reply_text, f"📊 *Твоя неделя: взгляд со стороны*\n\n{summary}")
+    else:
+        await update.message.reply_text("🧠 Разбор недели не собрался: ИИ не ответил до конца. Твои ответы сохранены.")
     await update.message.reply_text("Хорошей следующей недели! 💪")
     return ConversationHandler.END
 
@@ -2750,7 +2760,7 @@ async def monday_plan_reminder(context: ContextTypes.DEFAULT_TYPE):
     else:
         await context.bot.send_message(
             chat_id=MY_CHAT_ID,
-            text="☀️ Доброе утро! Планов на эту неделю нет — заполни /week в воскресенье.",
+            text="☀️ Доброе утро! Планов на эту неделю нет: заполни /week в воскресенье.",
         )
 
 # =====================
@@ -2775,7 +2785,6 @@ async def main():
             Q_JOY: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_joy)],
             Q3: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_q3)],
             Q4: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_q4)],
-            Q_JOY_PLAN: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_joy_plan)],
             Q5: [MessageHandler(filters.TEXT & ~filters.COMMAND, answer_plan_review)],
         },
         # повторный /ask посреди опроса начинает заново (через fallbacks: allow_reentry включать нельзя,
@@ -2809,7 +2818,6 @@ async def main():
     reflection_app.add_handler(CommandHandler("plan", plan_command))
     reflection_app.add_handler(CommandHandler("portrait", portrait_command))
     reflection_app.add_handler(CommandHandler("obsidian", obsidian_command))
-    reflection_app.job_queue.run_daily(morning_reminder, time=dtime(hour=10, minute=0, tzinfo=TIMEZONE))
     reflection_app.job_queue.run_daily(evening_questions, time=dtime(hour=21, minute=0, tzinfo=TIMEZONE))
     reflection_app.job_queue.run_monthly(monthly_gratitude_report, when=dtime(hour=9, tzinfo=TIMEZONE), day=1)
     reflection_app.job_queue.run_monthly(monthly_portrait_report, when=dtime(hour=10, tzinfo=TIMEZONE), day=1)
